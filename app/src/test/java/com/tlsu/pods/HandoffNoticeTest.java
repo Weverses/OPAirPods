@@ -95,11 +95,39 @@ public class HandoffNoticeTest {
         state.reset();assertNull(state.pending(old.id(),210));assertNull(state.current(old.id(),210));
         state.selectedLocal(SELF,220);var next=state.observe(SELF,MAC,2,230);assertTrue(next.id()>old.id());
     }
-    @Test public void disconnectCancelsDeliveryAndDropsPartialEvidence(){
+    @Test public void disconnectKeepsAConfirmedDestinationButDropsTheUndoAndPartialEvidence(){
         HandoffNotice state=new HandoffNotice();state.selectedLocal(SELF,100);var old=state.observe(SELF,MAC,2,200);
+        assertEquals(old,state.undoable(old.id(),210));
         state.requestRemote(SELF,IPHONE,210);state.observeOwner(SELF,IPHONE,220);
-        state.disconnected();assertNull(state.pending(old.id(),230));assertFalse(state.acknowledge(old.id(),230));
+        state.disconnected(java.util.Map.of(MAC,"Mac"),230);
+        assertEquals(old,state.pending(old.id(),230));assertNull(state.undoable(old.id(),230));
+        assertEquals("Mac",state.disconnectedPeerKind(old));assertNull(state.linkLost(235));
         assertNull(state.observePlayback(SELF,IPHONE,true,240));
-        assertFalse(state.selectedLocal(SELF,250).remote());
+        assertFalse(state.selectedLocal(SELF,250).remote());assertNull(state.pending(old.id(),250));
+    }
+    @Test public void aPlainLinkLossNeverUsesAnUnconfirmedDestination(){
+        HandoffNotice state=new HandoffNotice();state.selectedLocal(SELF,100);
+        state.requestRemote(SELF,MAC,200);state.observeOwner(SELF,MAC,210);
+        state.disconnected(java.util.Map.of(MAC,"Mac"),220);
+        var notice=state.linkLost(230);
+        assertEquals(HandoffNotice.Type.DISCONNECTED,notice.type());assertNull(notice.source());
+        assertNull(state.undoable(notice.id(),240));assertNull(state.linkLost(240));
+        state.reconnected();assertNull(state.pending(notice.id(),250));
+    }
+    @Test public void idleHandoffRequiresTheEarbudSourceAndSelectedOwnerToMatchTheRequest(){
+        HandoffNotice state=new HandoffNotice();state.selectedLocal(SELF,100);
+        assertNull(state.observe(SELF,MAC,0,200));
+        assertNull(state.observeOwner(SELF,IPHONE,210));
+        assertNull(state.requestRemote(SELF,MAC,220));
+        var notice=state.observeOwner(SELF,MAC,230);
+        assertEquals(MAC,notice.source());assertTrue(notice.remote());
+    }
+    @Test public void staleIdleSourceAndResumedLocalMediaCannotConfirmARequest(){
+        HandoffNotice state=new HandoffNotice();state.selectedLocal(SELF,100);
+        state.observe(SELF,MAC,0,200);state.requestRemote(SELF,MAC,1000);
+        assertNull(state.observeOwner(SELF,MAC,1010));
+        state.observe(SELF,SELF,2,1020);state.observeOwner(SELF,SELF,1030);
+        assertNull(state.observe(SELF,MAC,0,1040));state.observe(SELF,SELF,2,1050);
+        assertNull(state.observeOwner(SELF,MAC,1060));
     }
 }

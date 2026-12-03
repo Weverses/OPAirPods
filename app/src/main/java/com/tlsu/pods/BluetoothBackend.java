@@ -11,14 +11,22 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.Parcel;
 import android.os.SystemClock;
+import com.tlsu.pods.Routing.AudioSource;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 
 final class BluetoothBackend extends Binder {
     private static final long AUTOMATIC_SETTLE_MS = 500;
+    private static final long PLAYBACK_DISCOVERY_MS = 4000;
+    private static final long LINK_LOSS_SETTLE_MS = 750;
+    private static final long OUTPUT_SELECT_MS = 12000;
+    private static final String LAST_AIRPODS = "lastAirPodsAddress";
     final CaseBattery caseBattery = new CaseBattery();
     volatile CaseBatteryHooks.Publisher caseBatteryPublisher;
     private final CaseBatteryBleMonitor caseBatteryBle;
@@ -31,6 +39,7 @@ final class BluetoothBackend extends Binder {
     private volatile Object manager;
     volatile boolean nativeLoaded;
     private final Object controlsLock = new Object(), commandLock = new Object();
+    private final Object attConnectLock = new Object();
     private record Control(byte[] value, long received) {}
     private final Map<String, Map<Integer, Control>> states = new ConcurrentHashMap<>();
     private final Map<String, Map<Integer, ControlWrite>> controlWrites = new ConcurrentHashMap<>();
@@ -40,9 +49,7 @@ final class BluetoothBackend extends Binder {
     private record StemBinding(StemConfig config,BluetoothSocket socket,StemConfig.Dispatch dispatch,PlaybackSessions.Session<android.media.session.MediaController> playbackSession) {}
     private final Map<String,StemBinding> stemBindings=new ConcurrentHashMap<>();
     private final Map<String, AttChannel> channels = new ConcurrentHashMap<>();
-    private final Map<String, java.util.List<String>> peers = new ConcurrentHashMap<>();
     private final Map<String, java.util.List<Routing.Peer>> peerRecords=new ConcurrentHashMap<>();
-    private final Map<String, Long> sourceSequences=new ConcurrentHashMap<>();
     private final PlaybackSessions<android.media.session.MediaController> pausedSessions=new PlaybackSessions<>();
     private final Map<String,Map<String,Routing.PeerPlayback>> peerReports=new ConcurrentHashMap<>();
     private final Map<String,Claim> claims=new ConcurrentHashMap<>();
@@ -50,8 +57,7 @@ final class BluetoothBackend extends Binder {
     // The OEM may finish connecting after our wait times out. Keep each
     // control-only intent until the corresponding reader starts.
     private final java.util.Set<String> controlOnlyConnects=ConcurrentHashMap.newKeySet();
-    private final Map<String, String> audioSources = new ConcurrentHashMap<>();
-    private final Map<String, Integer> sourceTypes = new ConcurrentHashMap<>();
+    private final Map<String, AudioSource> audioSources = new ConcurrentHashMap<>();
     private final Map<String, Map<String,String>> peerTypes = new ConcurrentHashMap<>();
     private final Map<String,String> routeNotices = new ConcurrentHashMap<>();
     private final Map<String,HandoffNotice> handoffNotices=new ConcurrentHashMap<>();
@@ -69,7 +75,11 @@ final class BluetoothBackend extends Binder {
     private final Map<String,Boolean> mediaReported=new ConcurrentHashMap<>();
     private final Map<String,HandoffState.Ticket> validationClaims=new ConcurrentHashMap<>();
     private final Map<String,Long> openedAt=new ConcurrentHashMap<>();
+    private record PendingPlayback(BluetoothDevice device, MediaStartMonitor.Start start, long deadline) {}
+    private PendingPlayback pendingPlayback;
     private volatile BluetoothDevice lastDevice;
+    private long outputToken;
+    private volatile CompletableFuture<Bundle> outputSelection;
     private MediaStartMonitor playbackMonitor;
     private volatile boolean gameWarning;
     private long sequence;
@@ -124,8 +134,10 @@ final class BluetoothBackend extends Binder {
         if (!Boolean.TRUE.equals(headMotionWear.get(address))) return "请佩戴耳机，等待佩戴状态更新";
         if (remoteCall(device(address))) return "另一台设备正在通话，暂不启用头部操控";
         if (handoff.claiming(address) || handoff.remoteOwns(address)) return "耳机正在其他设备使用，请先切回此手机";
-        if (sourceTypes.getOrDefault(address, 0) != 0) {
-            try { if (!localAddress().equals(audioSources.get(address))) return "耳机正在其他设备使用，请先切回此手机"; }
+        AudioSource source = audioSource(address);
+        if (!source.recognized()) return "尚未确认耳机音频来源";
+        if (source.type() != AudioSource.NONE) {
+            try { if (!localAddress().equals(source.address())) return "耳机正在其他设备使用，请先切回此手机"; }
             catch (IOException e) { return "尚未确认耳机音频来源"; }
         }
         return null;
@@ -149,12 +161,18 @@ final class BluetoothBackend extends Binder {
         routingWorker.execute(()->{
             try{
                 if(!multiActive()||handoff.claiming(d.getAddress()))return;
-                String self=localAddress();
-                boolean playing=reportLocalMedia(d.getAddress(),self);
-                if(java.util.Objects.equals(mediaReported.get(d.getAddress()),playing))return;
+                String address=d.getAddress(),self=localAddress();
+                BluetoothSocket expected=sessions.get(address);
+                var records=peerRecords.getOrDefault(address,java.util.List.of());
+                if(expected==null||!audioSource(address).recognized()||Routing.localRoleLost(self,records))return;
+                boolean playing=reportLocalMedia(address,self);
+                if(java.util.Objects.equals(mediaReported.get(address),playing))return;
                 boolean sent=false;
-                for(String peer:peers.getOrDefault(d.getAddress(),java.util.List.of()))if(!peer.equals(self)){sendFrames(d,Routing.streamingInfo(self,peer,playing));sent=true;}
-                if(sent)mediaReported.put(d.getAddress(),playing);
+                for(String peer:Routing.activePeers(self,records)){
+                    sendFrames(d,()->canSendToPeer(address,self,peer,expected),Routing.streamingInfo(self,peer,playing));
+                    sent=true;
+                }
+                if(sent&&sessions.get(address)==expected)mediaReported.put(address,playing);
             }catch(Exception e){routeFailure(d,e);}
         });
     }
@@ -171,7 +189,10 @@ final class BluetoothBackend extends Binder {
         catch(Exception e){if(!gameWarning){gameWarning=true;module.error("Foreground identity unavailable",e);}return null;}
     }
     private boolean audioActive(int uid){try{return GamePlayback.audible(context,uid);}catch(Exception e){return false;}}
-    private boolean routeAudioActive(Claim claim){return claim.game!=null?claim.game.continues(currentGame()):audioActive(claim.audioUid);}
+    private boolean routeAudioActive(Claim claim){
+        if(claim.game!=null)return claim.game.continues(currentGame());
+        return claim.reconnect!=null?playbackStillActive(claim.reconnect):audioActive(claim.audioUid);
+    }
     private boolean routeAudioValid(Claim claim){
         boolean audible=routeAudioActive(claim);
         if(claim.game==null)return audible;
@@ -204,8 +225,12 @@ final class BluetoothBackend extends Binder {
     }
     private boolean remoteCall(BluetoothDevice device){
         String address=device.getAddress();
-        try{if(sourceTypes.getOrDefault(address,0)==1&&!localAddress().equals(audioSources.get(address)))return true;}catch(IOException ignored){}
+        AudioSource source = audioSource(address);
+        try{if(source.type()==AudioSource.CALL&&!localAddress().equals(source.address()))return true;}catch(IOException ignored){}
         return peerReports.getOrDefault(address,Map.of()).values().stream().anyMatch(report->report.message().call());
+    }
+    private AudioSource audioSource(String address) {
+        return audioSources.getOrDefault(address, AudioSource.UNREPORTED);
     }
     private boolean canAutomaticallySwitch(BluetoothDevice device,boolean returningToGame){
         String address=device.getAddress();
@@ -215,15 +240,16 @@ final class BluetoothBackend extends Binder {
     private boolean canAutomaticallySwitch(String address,String self,BluetoothSocket expected,boolean returningToGame){
         synchronized(controlsLock){
             return expected!=null&&sessions.get(address)==expected&&expected.isConnected()
-                    &&Routing.canAutomaticallySwitch(self,audioSources.get(address),sourceTypes.getOrDefault(address,0),
-                    sourceSequences.getOrDefault(address,0L),peerRecords.get(address),peerReports.getOrDefault(address,Map.of()),returningToGame);
+                    &&Routing.canAutomaticallySwitch(self,audioSource(address),peerRecords.get(address),
+                    peerReports.getOrDefault(address,Map.of()),returningToGame);
         }
     }
     private boolean reportLocalMedia(String address,String self){
         if(!MediaPlayback.playing(context))return false;
         synchronized(controlsLock){
+            AudioSource source = audioSource(address);
             return !handoff.claiming(address)&&!handoff.remoteOwns(address)
-                    &&sourceTypes.getOrDefault(address,0)==2&&self.equals(audioSources.get(address));
+                    &&source.type()==AudioSource.MEDIA&&self.equals(source.address());
         }
     }
     private boolean needsReclaim(BluetoothDevice d){
@@ -232,18 +258,50 @@ final class BluetoothBackend extends Binder {
         try{
             socket(d);String self=localAddress();
             synchronized(controlsLock){
-                return Routing.needsReclaim(self,audioSources.get(address),sourceTypes.getOrDefault(address,0),
+                AudioSource source = audioSource(address);
+                return source.recognized() && Routing.needsReclaim(self,source.address(),source.type(),
                         handoff.remoteOwns(address),peerRecords.getOrDefault(address,java.util.List.of()));
             }
         }catch(Exception e){return true;}
     }
     private void onLocalPlaybackStarted(MediaStartMonitor.Start start){
-        BluetoothDevice d=lastDevice;
-        if(d==null||!autoMedia())return;
-        if(!canAutomaticallySwitch(d,false)){
+        if(!autoMedia())return;
+        BluetoothDevice d=recentAirPods();
+        if(d==null)return;
+        long deadline=SystemClock.elapsedRealtime()+PLAYBACK_DISCOVERY_MS;
+        routingWorker.execute(()->{
+            if(!d.equals(lastDevice)||!autoMedia()||claims.containsKey(d.getAddress()))return;
+            PendingPlayback previous = pendingPlayback;
+            boolean samePlayback = previous != null && previous.device().equals(d)
+                    && start.uid() >= 0 && previous.start().uid() == start.uid()
+                    && playbackStillActive(previous.start());
+            if (samePlayback && previous.start().player() != null && start.player() == null) return;
+            var pending=new PendingPlayback(d,start,samePlayback ? previous.deadline() : deadline);
+            pendingPlayback=pending;
+            tryPlaybackStart(pending);
+        });
+    }
+    private void tryPlaybackStart(PendingPlayback pending){
+        if(pendingPlayback!=pending)return;
+        BluetoothDevice d=pending.device();
+        MediaStartMonitor.Start start=pending.start();
+        if(!d.equals(lastDevice)||!autoMedia()||claims.containsKey(d.getAddress())||outputPending()||!playbackStillActive(start)){
+            pendingPlayback=null;
+            return;
+        }
+        if(SystemClock.elapsedRealtime()>=pending.deadline()){
+            pendingPlayback=null;
             module.info("Automatic AirPods switch skipped: idle source unconfirmed");
             return;
         }
+        BluetoothSocket control = sessions.get(d.getAddress());
+        boolean reconnect = (control == null || !control.isConnected()) && Boolean.FALSE.equals(aclConnected(d))
+                && canConnectControl(d) && AudioLinks.usingBuiltInOutput(context);
+        if(!reconnect&&!canAutomaticallySwitch(d,false)){
+            routingWorker.schedule(()->tryPlaybackStart(pending),250,java.util.concurrent.TimeUnit.MILLISECONDS);
+            return;
+        }
+        pendingPlayback=null;
         boolean gameSource;GameReturnState.Target game;
         try{
             gameSource=GamePlayback.gameSource(context,start.uid(),start.gameUsage());
@@ -259,32 +317,90 @@ final class BluetoothBackend extends Binder {
                 return;
             }
         }
-        if(!needsReclaim(d))return;
+        if(!reconnect&&!needsReclaim(d))return;
         Bundle intent=BridgeClient.forDevice(d.getAddress());intent.putBoolean("automatic",true);
         if(start.player()==null){intent.putBoolean("audioOnly",true);intent.putInt("audioUid",start.uid());}
         module.info("Playback intent: uid="+start.uid()+" mode="+mode);
-        queueRoute(d,intent,start.player(),game).whenComplete((result,error)->{if(error!=null)module.info("Automatic takeover ended: "+error.getMessage());});
+        if(reconnect)module.info("Playback started while AirPods were disconnected; reconnecting for media");
+        queueRoute(d,intent,start.player(),game,reconnect?start:null).whenComplete((result,error)->{
+            if(error!=null)module.info("Automatic takeover ended: "+error.getMessage());
+        });
+    }
+    private synchronized BluetoothDevice recentAirPods() {
+        if (context.checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT) != android.content.pm.PackageManager.PERMISSION_GRANTED)
+            return null;
+        if (lastDevice != null && lastDevice.getBondState() == BluetoothDevice.BOND_BONDED) return lastDevice;
+        String address = context.getSharedPreferences("colorpods", 0).getString(LAST_AIRPODS, null);
+        if (BluetoothAdapter.checkBluetoothAddress(address)) {
+            BluetoothDevice saved = device(address);
+            if (saved.getBondState() == BluetoothDevice.BOND_BONDED && (AudioLinks.pairedAirPods(saved) || isAirPods(saved))) {
+                lastDevice = saved;
+                return saved;
+            }
+        }
+        // The first run after an upgrade may only have the system's pairing history.
+        BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+        if (adapter == null || !adapter.isEnabled()) return null;
+        try {
+            Object history = Reflect.call(adapter, "getMostRecentlyConnectedDevices", new Class<?>[0]);
+            if (history instanceof List<?> devices) for (Object entry : devices) {
+                if (entry instanceof BluetoothDevice recent && AudioLinks.pairedAirPods(recent)) {
+                    lastDevice = recent;
+                    return recent;
+                }
+            }
+        } catch (ReflectiveOperationException ignored) {}
+        return null;
+    }
+    private boolean playbackStillActive(MediaStartMonitor.Start start){
+        if(start.player()==null)return audioActive(start.uid());
+        var state=start.player().getPlaybackState();
+        return MediaPlayback.local(start.player())&&state!=null&&state.getState()==android.media.session.PlaybackState.STATE_PLAYING;
     }
     void manager(Object value) throws ReflectiveOperationException {
         manager = value;
-        attach((Context) Reflect.field(value, "mContext"));
+        if (context == null) attach((Context) airPodsField(value, HostTargets.EXT_MANAGER_CONTEXT));
         module.info("Captured OEM AirPodsManager");
     }
     boolean isAirPods(BluetoothDevice device){
-        if(device==null||manager==null)return false;
+        Object current=manager;
+        if(device==null||current==null)return false;
         if(sessions.containsKey(device.getAddress()))return true;
-        try{return Boolean.TRUE.equals(Reflect.call(manager,"checkIsAirpodsDevice",new Class[]{BluetoothDevice.class},device));}
+        try{return Boolean.TRUE.equals(airPodsMethod(current,HostTargets.EXT_MANAGER_IDENTIFY).invoke(current,device));}
         catch(Exception ignored){return false;}
+    }
+    private static java.lang.reflect.Method airPodsMethod(Object manager, String key) throws NoSuchMethodException {
+        var method = HostTargets.methodOrNull(key, manager.getClass().getClassLoader());
+        if (method == null) throw new NoSuchMethodException(key);
+        return method;
+    }
+    private static Object airPodsField(Object manager, String key) throws ReflectiveOperationException {
+        var field = HostTargets.fieldOrNull(key, manager.getClass().getClassLoader());
+        if (field == null) throw new NoSuchFieldException(key);
+        return field.get(manager);
     }
     boolean currentReader(BluetoothDevice device, BluetoothSocket reader) {
         return reader == null || sessions.get(device.getAddress()) == reader;
     }
-    void packet(byte[] bytes, int length, BluetoothDevice device,BluetoothSocket reader) {
+    synchronized void packet(byte[] bytes, int length, BluetoothDevice device,BluetoothSocket reader) {
         if (device == null || !Routing.header(bytes, length)) return;
-        if(reader!=null&&sessions.get(device.getAddress())!=reader)return;
-        if(!sessions.containsKey(device.getAddress()))try{sessionOpened(device,socket(device));}catch(Exception ignored){}
-        BluetoothSocket packetSession=sessions.get(device.getAddress());
-        if (bytes[4] == 0x31 && packetSession != null) {
+        String address = device.getAddress();
+        BluetoothSocket observed = sessions.get(address);
+        if (reader != null) {
+            if (observed != reader) return;
+        } else {
+            // Hooks can attach after an OEM reader has already started.
+            try {
+                BluetoothSocket current = socket(device);
+                if (observed != current) sessionOpened(device, current);
+                observed = current;
+            } catch (Exception ignored) {
+                return;
+            }
+        }
+        // Serialize synchronous packet state with session replacement.
+        BluetoothSocket packetSession = observed;
+        if (bytes[4] == 0x31) {
             CaseBatteryBleCodec.Keys keys = CaseBatteryBleCodec.keys(bytes, length);
             if (keys != null) caseBatteryBle.keys(device.getAddress(), packetSession, keys);
             return;
@@ -295,27 +411,24 @@ final class BluetoothBackend extends Binder {
             if (!worn.equals(old)) spatial.changed();
         }
         if (HeadMotionCodec.header(bytes, length, 0x17)) {
-            spatial.packet(device.getAddress(),reader,bytes,length,SystemClock.elapsedRealtimeNanos());
+            spatial.packet(address,reader,bytes,length,SystemClock.elapsedRealtimeNanos());
             headMotion.packet(device.getAddress(), packetSession, bytes, length); return;
         }
         if(bytes[4]==0x63){
             try{
                 CustomEq eq=CustomEq.parse(bytes,length);
-                synchronized(controlsLock){if(packetSession!=null&&sessions.get(device.getAddress())==packetSession)eqReports.put(device.getAddress(),new Control(eq.value(),++sequence));}
+                synchronized(controlsLock){eqReports.put(address,new Control(eq.value(),++sequence));}
             }catch(IllegalArgumentException ignored){}
             return;
         }
         if (bytes[4] == 0x2e) {
             try {
-                String address=device.getAddress();
                 var records=Routing.peerRecords(bytes,length);
                 java.util.List<Routing.Peer> previous;
                 synchronized(controlsLock){
-                    if(packetSession==null||sessions.get(address)!=packetSession)return;
-                    peers.put(address,records.stream().map(Routing.Peer::address).collect(java.util.stream.Collectors.toList()));
                     previous=peerRecords.put(address,records);
                     Map<String,Routing.PeerPlayback> reports=peerReports.get(address);
-                    if(reports!=null)reports.keySet().removeIf(sender->records.stream().noneMatch(peer->peer.role()!=0&&peer.address().equals(sender)));
+                    if(reports!=null)reports.keySet().removeIf(sender->records.stream().noneMatch(peer->peer.active()&&peer.address().equals(sender)));
                 }
                 if(!records.equals(previous))try{String self=localAddress();module.info("TiPi peers: "+records.stream().map(p->(self.equals(p.address())?"self":"peer")+"/role="+Integer.toHexString(p.role())+"/state="+Integer.toHexString(p.state())).collect(java.util.stream.Collectors.toList()));}catch(IOException ignored){}
                 announce(device);
@@ -323,23 +436,23 @@ final class BluetoothBackend extends Binder {
                 BluetoothSocket active=sessions.get(device.getAddress());if(active!=null&&!validated.contains(active))routingWorker.execute(()->validateSession(device,active)); } catch (IllegalArgumentException ignored) {}
         }
         if (bytes[4] == 0x0e && length >= 13) {
-            String address=device.getAddress(),source=Routing.mac(bytes,6,true);
+            String source=Routing.mac(bytes,6,true);
             int sourceType=bytes[12]&255;
-            boolean changed;
+            AudioSource previous, current;
             synchronized(controlsLock){
-                if(packetSession==null||sessions.get(address)!=packetSession)return;
-                String previous=audioSources.put(address,source);
-                Integer type=sourceTypes.put(address,sourceType);
-                sourceSequences.put(address,++sequence);
-                changed=!source.equals(previous)||!java.util.Objects.equals(type,sourceType);
+                current = new AudioSource(source, sourceType, ++sequence);
+                previous = audioSources.put(address, current);
+            }
+            boolean changed = previous == null || previous.type() != sourceType || !source.equals(previous.address());
+            if (changed) headMotion.changed();
+            spatial.changed();
+            routingWorker.execute(() -> updateStemForSource(device, packetSession));
+            if (!current.recognized()) {
+                if (previous == null || previous.type() != sourceType)
+                    module.info("Unrecognized AirPods audio source type: " + sourceType);
+                return;
             }
             if(changed)try{module.info("Audio source: local="+localAddress().equals(source)+" type="+sourceType);}catch(IOException ignored){}
-            spatial.changed();
-            routingWorker.execute(()->{
-                if(packetSession==null||sessions.get(device.getAddress())!=packetSession)return;
-                if(stemRouteLocal(device))restoreStem(device,packetSession);
-                else try{suspendStem(device);}catch(Exception e){module.info("Stem route suspension unavailable: "+e.getMessage());}
-            });
 
             if(multiActive())try{
                 String self=localAddress();long at=SystemClock.elapsedRealtime();
@@ -352,28 +465,27 @@ final class BluetoothBackend extends Binder {
                     .observe(self,source,sourceType,at);
                 queueHandoffNotice(device,notice);
                 routingWorker.execute(()->{
-                    if(packetSession==null||sessions.get(address)!=packetSession)return;
+                    if(sessions.get(address)!=packetSession)return;
                     GameReturnState state=gameState(device);
                     state.source(self,source,sourceType,at);
                     if(localIdle)state.selectedLocalIdle();
                 });
             }catch(IOException e){routeFailure(device,e);}
-            synchronized (controlsLock) { controlsLock.notifyAll(); }
         }
         if(bytes[4]==0x11)try{
             Routing.Message message=Routing.response(bytes,length);
-            String address=device.getAddress();
             Routing.PeerPlayback previous;
             synchronized(controlsLock){
-                if(packetSession==null||sessions.get(address)!=packetSession)return;
                 var records=peerRecords.get(address);
-                boolean currentPeer=records==null||records.stream().anyMatch(peer->peer.role()!=0&&peer.address().equals(message.sender()));
-                previous=message.decisive()&&(currentPeer||message.sender().equals(audioSources.get(address)))
+                boolean currentPeer=records==null||records.stream().anyMatch(peer->peer.active()&&peer.address().equals(message.sender()));
+                AudioSource audio = audioSource(address);
+                previous=message.decisive()&&(currentPeer||audio.recognized()&&message.sender().equals(audio.address()))
                         ?peerReports.computeIfAbsent(address,k->new ConcurrentHashMap<>()).put(message.sender(),new Routing.PeerPlayback(message,++sequence)):null;
             }
             if(message.kind()!=null)peerTypes.computeIfAbsent(device.getAddress(),k->new ConcurrentHashMap<>()).put(message.sender(),message.kind());
-            if(multiActive()&&peers.getOrDefault(device.getAddress(),java.util.List.of()).contains(message.sender())){
+            if(multiActive()){
                 String self=localAddress();long now=SystemClock.elapsedRealtime();
+                if(!canSendToPeer(address,self,message.sender(),packetSession))return;
                 HandoffNotice notice=handoffNotices.computeIfAbsent(device.getAddress(),k->new HandoffNotice());
                 if(message.relinquish()){
                     yieldAudio(device,handoff.requestRemote(device.getAddress()),message.reversed()?"另一台设备已撤销切换，可手动切回手机":"音频已交给另一台设备，控制连接保留");
@@ -382,7 +494,7 @@ final class BluetoothBackend extends Binder {
                 if(message.decisive()&&!handoff.claiming(device.getAddress()))
                     queueHandoffNotice(device,notice.observePlayback(self,message.sender(),Boolean.TRUE.equals(message.playing()),now));
                 routingWorker.execute(()->{
-                    if(packetSession==null||sessions.get(device.getAddress())!=packetSession)return;
+                    if(sessions.get(address)!=packetSession)return;
                     GameReturnState state=gameState(device);
                     if(message.relinquish())state.remoteRequest(message.sender());
                     state.playback(message.sender(),message.decisive()?message.playing():null,message.call(),now);
@@ -404,12 +516,8 @@ final class BluetoothBackend extends Binder {
         if (!Protocol.COMMANDS.containsKey(command)&&command!=6&&command!=0x39) return;
         if(command==0x17)module.info("AACP press-speed state received: "+Protocol.hex(bytes,7,11));
         synchronized (controlsLock) {
-            // The reader may have ended after the entry check. In particular,
-            // an old 0x39 report must not configure the replacement binding.
-            if(packetSession==null||sessions.get(device.getAddress())!=packetSession)return;
-            states.computeIfAbsent(device.getAddress(), k -> new ConcurrentHashMap<>())
+            states.computeIfAbsent(address, k -> new ConcurrentHashMap<>())
                 .put(command, new Control(Arrays.copyOfRange(bytes, 7, 11), ++sequence));
-            controlsLock.notifyAll();
         }
         if(command==0x39){StemBinding binding=stemBindings.get(device.getAddress());int mask=bytes[7]&255;
             if(binding!=null&&binding.socket==packetSession&&mask<=15)binding.dispatch.report(mask);}
@@ -426,6 +534,12 @@ final class BluetoothBackend extends Binder {
             }
         }
     }
+    private void updateStemForSource(BluetoothDevice device, BluetoothSocket expected) {
+        if (sessions.get(device.getAddress()) != expected) return;
+        if (stemRouteLocal(device)) restoreStem(device, expected);
+        else try { suspendStem(device); }
+        catch (Exception e) { module.info("Stem route suspension unavailable: " + e.getMessage()); }
+    }
     private void observeHandoffOwner(BluetoothDevice device,java.util.List<Routing.Peer> records){
         String address=device.getAddress();
         if(!multiActive()||handoff.claiming(address))return;
@@ -441,7 +555,7 @@ final class BluetoothBackend extends Binder {
     }
     private void queueHandoffNotice(BluetoothDevice device,HandoffNotice.Event event){
         if(event==null)return;
-        module.info("Handoff notice confirmed: id="+event.id()+" remote="+event.remote());
+        module.info("Handoff notice confirmed: id="+event.id()+" type="+event.type());
         routingWorker.schedule(()->publishHandoffNotice(device,event),event.remote()?600:0,java.util.concurrent.TimeUnit.MILLISECONDS);
     }
     private void publishHandoffNotice(BluetoothDevice device,HandoffNotice.Event event){
@@ -469,15 +583,28 @@ final class BluetoothBackend extends Binder {
         routingWorker.schedule(()->publishModeNotice(device,event),HandoffNotice.RETRY_MS,java.util.concurrent.TimeUnit.MILLISECONDS);
     }
     synchronized void sessionOpened(BluetoothDevice device,BluetoothSocket socket){
-        BluetoothSocket previous=sessions.get(device.getAddress());if(previous==socket)return;
-        if(previous!=null)disconnected(device);sessions.put(device.getAddress(),socket);lastDevice=device;openedAt.put(device.getAddress(),SystemClock.elapsedRealtime());sessionCounts.merge(device.getAddress(),1,Integer::sum);module.info("OEM AACP session opened");
-        if (controlOnlyConnects.remove(device.getAddress())) {
+        String address = device.getAddress();
+        BluetoothSocket previous = sessions.get(address);
+        if (previous == socket) return;
+        if (previous != null) clearSession(device);
+        sessions.put(address, socket);
+        HandoffNotice notice=handoffNotices.get(address);
+        if(notice!=null)notice.reconnected();
+        lastDevice = device;
+        if (context != null) {
+            var preferences = context.getSharedPreferences("colorpods", 0);
+            if (!address.equals(preferences.getString(LAST_AIRPODS, null)))
+                preferences.edit().putString(LAST_AIRPODS, address).apply();
+        }
+        openedAt.put(address, SystemClock.elapsedRealtime());
+        sessionCounts.merge(address, 1, Integer::sum);
+        module.info("OEM AACP session opened");
+        if (controlOnlyConnects.remove(address)) {
             validated.add(socket);
             module.info("Control-only AACP session opened");
         }
         caseBatteryBle.opened(device, socket);
         spatial.changed();
-        Claim pending=claims.get(device.getAddress());if(pending!=null&&!pending.automatic&&handoff.preparing(pending.ticket))pending.socket=socket;
         requestState(device,1000);
         new Handler(Looper.getMainLooper()).postDelayed(()->routingWorker.execute(()->restoreStem(device,socket)),1500);
         new Handler(Looper.getMainLooper()).postDelayed(()->routingWorker.execute(()->validateSession(device,socket)),5000);
@@ -489,23 +616,28 @@ final class BluetoothBackend extends Binder {
             if(!multiActive()||sessions.get(address)!=expected||validated.contains(expected)||handoff.claiming(address)||SystemClock.elapsedRealtime()<openedAt.getOrDefault(address,0L)+5000)return;
             String self=localAddress();
             if(gameState(device).pending()){validated.add(expected);module.info("Passive AACP restore: foreground game loan retained");return;}
-            if(handoff.remoteOwns(address)||sourceTypes.getOrDefault(address,0)!=0&&!self.equals(audioSources.get(address))){validated.add(expected);module.info("Passive AACP restore: remote route retained");return;}
+            AudioSource source = audioSource(address);
+            if(!source.recognized())return;
+            if(handoff.remoteOwns(address)||source.type()!=AudioSource.NONE&&!self.equals(source.address())){validated.add(expected);module.info("Passive AACP restore: remote route retained");return;}
             // Opening a control channel is not a playback intent. With another
             // host present, keep its/current idle selection until a real request.
-            var currentPeers=peers.get(address);
+            var currentPeers=peerRecords.get(address);
             if(currentPeers==null)return;
-            if(currentPeers.stream().anyMatch(p->!p.equals(self))){validated.add(expected);module.info("Passive AACP restore: multi-device selection retained");return;}
+            if(currentPeers.stream().anyMatch(p->!p.address().equals(self))){validated.add(expected);module.info("Passive AACP restore: multi-device selection retained");return;}
+            if(!canAutomaticallySwitch(address,self,expected,false))return;
             validated.add(expected);HandoffState.Ticket validation=handoff.beginClaim(address);validationClaims.put(address,validation);
             sendFrames(device,()->multiActive()&&handoff.claiming(validation)&&canAutomaticallySwitch(address,self,expected,false)
-                    &&peers.getOrDefault(address,java.util.List.of()).stream().allMatch(self::equals),()->handoff.arm(validation),Routing.ownership(true));requestState(device,500);
+                    &&peerRecords.getOrDefault(address,List.of()).stream().allMatch(peer->self.equals(peer.address())),()->handoff.arm(validation),Routing.ownership(true));requestState(device,500);
             module.info("Initial AACP validation claim sent");
             new Handler(Looper.getMainLooper()).postDelayed(()->routingWorker.execute(()->{
                 try{
                     if(sessions.get(address)!=expected||!multiActive()||!handoff.claiming(validation)){validationClaims.remove(address,validation);return;}
                     validationClaims.remove(address,validation);
-                    boolean localAudio=self.equals(audioSources.get(address))&&sourceTypes.getOrDefault(address,0)!=0;
-                    module.info("Validation settled: localSource="+localAudio+" localPlayback="+MediaPlayback.playing(context)+" peerCount="+peers.getOrDefault(address,java.util.List.of()).size());
-                    if(!localAudio&&sourceTypes.getOrDefault(address,0)!=0){
+                    AudioSource observed = audioSource(address);
+                    if (!observed.recognized()) { handoff.cancel(validation); return; }
+                    boolean localAudio=self.equals(observed.address())&&observed.type()!=AudioSource.NONE;
+                    module.info("Validation settled: localSource="+localAudio+" localPlayback="+MediaPlayback.playing(context)+" peerCount="+peerRecords.getOrDefault(address,List.of()).size());
+                    if(!localAudio&&observed.type()!=AudioSource.NONE){
                         yieldAudio(device,handoff.requestRemote(address),"音频来源已切换到另一台设备");
                     }else{
                         handoff.finishClaim(validation,true);
@@ -516,10 +648,36 @@ final class BluetoothBackend extends Binder {
         }catch(Exception e){HandoffState.Ticket validation=validationClaims.remove(address);if(validation!=null)handoff.finishClaim(validation,false);routeFailure(device,e);}
     }
     synchronized void sessionClosed(BluetoothDevice device,BluetoothSocket socket){
-        if(!sessions.remove(device.getAddress(),socket))return;validated.remove(socket);
-        routingWorker.execute(()->motionStream.forget(device.getAddress(),socket));
-        sessionDrops.merge(device.getAddress(),1,Integer::sum);
-        module.info("OEM AACP reader ended; clearing stale device state");disconnected(device);recoverControl(device);
+        if(sessions.get(device.getAddress())!=socket)return;
+        module.info("OEM AACP reader ended; clearing stale device state");
+        endControlSession(device);
+        recoverControl(device);
+    }
+    BluetoothSocket observedSocket(BluetoothDevice device) {
+        return device == null ? null : sessions.get(device.getAddress());
+    }
+    synchronized void controlClosed(BluetoothDevice device, BluetoothSocket expected) {
+        if (expected != null && observedSocket(device) == expected && !expected.isConnected()) endControlSession(device);
+    }
+    private void endControlSession(BluetoothDevice device) {
+        String address = device.getAddress();
+        AudioSource previous = audioSource(address);
+        int generation = sessionCounts.getOrDefault(address, 0);
+        clearSession(device);
+        if (!multiActive() || !previous.reported() || !previous.recognized() || previous.type() == AudioSource.NONE) return;
+        try {
+            if (!localAddress().equals(previous.address())) return;
+            routingWorker.schedule(() -> confirmLinkLoss(device, generation), LINK_LOSS_SETTLE_MS,
+                    java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (IOException ignored) {}
+    }
+    private synchronized void confirmLinkLoss(BluetoothDevice device, int generation) {
+        String address = device.getAddress();
+        BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+        if (!multiActive() || sessions.containsKey(address) || sessionCounts.getOrDefault(address, 0) != generation
+                || adapter == null || !adapter.isEnabled() || !Boolean.FALSE.equals(aclConnected(device))) return;
+        HandoffNotice notice = handoffNotices.computeIfAbsent(address, key -> new HandoffNotice());
+        queueHandoffNotice(device, notice.linkLost(SystemClock.elapsedRealtime()));
     }
     boolean suppressGamePlay(String address,int key,boolean pressed){
         // AVRCP PLAY (0x44), not pause, volume or any app's own play controls.
@@ -547,6 +705,11 @@ final class BluetoothBackend extends Binder {
         routingWorker.execute(()->{
             try{
                 if(!valid.getAsBoolean())return;
+                String address=device.getAddress(),self=localAddress();
+                BluetoothSocket expected=sessions.get(address);
+                java.util.function.BooleanSupplier canYield=()->valid.getAsBoolean()&&expected!=null
+                        &&sessions.get(address)==expected&&!Routing.localRoleLost(self,peerRecords.getOrDefault(address,java.util.List.of()));
+                if(!canYield.getAsBoolean())return;
                 if(pauseMedia){
                     if(autoGameReturn()){
                         long id=gameState(device).capture(currentGame());
@@ -554,13 +717,14 @@ final class BluetoothBackend extends Binder {
                             gameGuard(device).arm(target,SystemClock.elapsedRealtime());module.info("Game return armed for foreground game");
                             routingWorker.schedule(()->watchGameReturn(device,id),500,java.util.concurrent.TimeUnit.MILLISECONDS);}
                     }
-                    var paused=pausedSessions.pause(playbackSession,()->valid.getAsBoolean()?MediaPlayback.pause(context,null):java.util.List.of());
+                    var paused=pausedSessions.pause(playbackSession,()->canYield.getAsBoolean()?MediaPlayback.pause(context,null):java.util.List.of());
                     if(!paused.isEmpty())module.info("Remote handoff: paused "+paused.get(0).getPackageName());
                 }
                 try{suspendStem(device);}catch(Exception e){module.info("Stem handoff suspension unavailable: "+e.getMessage());}
-                sendFrames(device,valid,Routing.ownership(false));
-                String self=localAddress();for(String peer:peers.getOrDefault(device.getAddress(),java.util.List.of()))if(!peer.equals(self))sendFrames(device,valid,Routing.streamingInfo(self,peer,false));
-                if(!valid.getAsBoolean())return;
+                sendFrames(device,canYield,Routing.ownership(false));
+                for(String peer:Routing.activePeers(self,peerRecords.getOrDefault(address,java.util.List.of())))
+                    sendFrames(device,()->canYield.getAsBoolean()&&canSendToPeer(address,self,peer,expected),Routing.streamingInfo(self,peer,false));
+                if(!canYield.getAsBoolean())return;
                 mediaReported.put(device.getAddress(),false);
                 // Upstream disconnects A2DP/HFP here. In the native ColorOS
                 // integration that makes Settings report the earbuds disconnected.
@@ -602,7 +766,8 @@ final class BluetoothBackend extends Binder {
         requireControlLink(device,activeRequest);
         if(!prepareControlConnect(device,controlOnly))return;
         if (controlOnly) module.info("Requesting OEM AACP control-only connection");
-        Reflect.call(manager,"checkAndConnectAirPods",new Class[]{BluetoothDevice.class},device);
+        Object current = manager;
+        airPodsMethod(current, HostTargets.EXT_MANAGER_RECONNECT).invoke(current, device);
         long until=SystemClock.elapsedRealtime()+timeout;
         while(SystemClock.elapsedRealtime()<until){if(!valid.getAsBoolean())throw new IOException("控制恢复已取消");requireControlLink(device,activeRequest);try{socket(device);return;}catch(Exception ignored){}SystemClock.sleep(100);}
         throw new IOException("原生控制通道重连超时，请检查耳机是否可用后重试");
@@ -624,31 +789,35 @@ final class BluetoothBackend extends Binder {
             }catch(Exception e){if(!valid.getAsBoolean()||!Boolean.TRUE.equals(aclConnected(device)))return;routeFailure(device,e);recoverControl(device);}
         }),attempt*1000L);
     }
-    synchronized void disconnected(BluetoothDevice device) {
-        if (device == null) return;
-        headMotionWear.remove(device.getAddress());
-        headMotion.disconnected(device.getAddress());
-        caseBattery.disconnected(device.getAddress());
-        caseBatteryBle.closed(device.getAddress());
-        pausedSessions.disconnected(device.getAddress());
-        stemBindings.remove(device.getAddress());
+    private void clearSession(BluetoothDevice device) {
+        String address = device.getAddress();
+        BluetoothSocket ended = sessions.remove(address);
+        if (ended != null) {
+            validated.remove(ended);
+            sessionDrops.merge(address, 1, Integer::sum);
+            routingWorker.execute(() -> motionStream.forget(address, ended));
+        }
+        handoff.disconnected(address);
+        headMotionWear.remove(address);
+        headMotion.disconnected(address);
+        caseBattery.disconnected(address);
+        caseBatteryBle.closed(address);
+        pausedSessions.disconnected(address);
+        stemBindings.remove(address);
         GameReturnState game=gameState(device);boolean retain=false;
         if(autoGameReturn()&&game.pending())try{
             retain=game.target().sameApp(currentForeground())&&Boolean.TRUE.equals(Reflect.call(device,"isConnected",new Class[0]));
         }catch(Exception ignored){}
-        BluetoothSocket ended=sessions.remove(device.getAddress());if(ended!=null){validated.remove(ended);sessionDrops.merge(device.getAddress(),1,Integer::sum);}handoff.disconnected(device.getAddress());
-        if(ended!=null)routingWorker.execute(()->motionStream.forget(device.getAddress(),ended));
         spatial.changed();
         synchronized(controlsLock){
-            String address=device.getAddress();
             states.remove(address);controlWrites.remove(address);controlRefreshes.remove(address);eqReports.remove(address);eqWrites.remove(address);
-            peerReports.remove(address);peers.remove(address);peerRecords.remove(address);
-            sourceSequences.remove(address);audioSources.remove(address);sourceTypes.remove(address);
+            peerReports.remove(address);peerRecords.remove(address);audioSources.remove(address);
         }
         requested.remove(device.getAddress());
         validationClaims.remove(device.getAddress());mediaReported.remove(device.getAddress());openedAt.remove(device.getAddress());
-        peerTypes.remove(device.getAddress());routeNotices.remove(device.getAddress());announced.removeIf(key->key.startsWith(device.getAddress()+"/"));
-        HandoffNotice notice=handoffNotices.get(device.getAddress());if(notice!=null)notice.disconnected();
+        HandoffNotice notice=handoffNotices.get(address);
+        if(notice!=null)notice.disconnected(peerTypes.getOrDefault(address,Map.of()),SystemClock.elapsedRealtime());
+        peerTypes.remove(address);routeNotices.remove(address);announced.removeIf(key->key.startsWith(address+"/"));
         ListeningModeNotice modeNotice=modeNotices.get(device.getAddress());if(modeNotice!=null)modeNotice.disconnected();
         if(retain){
             long id=game.controlLost(SystemClock.elapsedRealtime());gameGuard(device).arm(game.target(),SystemClock.elapsedRealtime());
@@ -656,12 +825,11 @@ final class BluetoothBackend extends Binder {
             module.info("AACP reconnect retained foreground game; awaiting fresh peer playback");
         }else{game.disconnected();gameGuard(device).settle(SystemClock.elapsedRealtime());}
         AttChannel channel = channels.remove(device.getAddress()); if (channel != null) channel.close();
-        synchronized (controlsLock) { controlsLock.notifyAll(); }
     }
     private BluetoothSocket socket(BluetoothDevice device) throws Exception {
         Object current = manager;
         if (current == null) throw new IOException("原生 AirPods 服务尚未初始化");
-        BluetoothSocket socket = (BluetoothSocket) Reflect.call(current, "getDeviceSocket", new Class[]{BluetoothDevice.class}, device);
+        BluetoothSocket socket = (BluetoothSocket) airPodsMethod(current, HostTargets.EXT_MANAGER_SOCKET).invoke(current, device);
         if (socket == null || !socket.isConnected()) throw new IOException("请先连接此 AirPods，模块不会另建 AACP 连接");
         return socket;
     }
@@ -674,7 +842,7 @@ final class BluetoothBackend extends Binder {
         module.info("AACP write command="+Integer.toHexString(command)+" value="+Protocol.hex(value,0,value.length));
         synchronized (commandLock) {
             BluetoothSocket socket = socket(device);
-            Handler worker = (Handler) Reflect.field(manager, "mWorkerHandler");
+            Handler worker = (Handler) airPodsField(manager, HostTargets.EXT_MANAGER_WORKER);
             if (worker == null) throw new IOException("原生工作线程不可用");
             java.util.concurrent.CompletableFuture<ControlWrite> written = new java.util.concurrent.CompletableFuture<>();
             if (!worker.post(() -> {
@@ -682,9 +850,14 @@ final class BluetoothBackend extends Binder {
                     if (written.isCancelled()) return;
                     if (socket(device)!=socket) throw new IOException("耳机连接已变化，请重试");
                     long before;Map<Integer,ControlWrite> writes;
-                    synchronized(controlsLock){before=sequence;writes=controlWrites.computeIfAbsent(device.getAddress(),k->new ConcurrentHashMap<>());}
                     OutputStream output = socket.getOutputStream();
-                    synchronized (output) { output.write(packet); output.flush(); }
+                    synchronized (output) {
+                        if (written.isCancelled()) return;
+                        if (socket(device) != socket) throw new IOException("耳机连接已变化，请重试");
+                        synchronized(controlsLock){before=sequence;writes=controlWrites.computeIfAbsent(device.getAddress(),k->new ConcurrentHashMap<>());}
+                        output.write(packet);
+                        output.flush();
+                    }
                     ControlWrite update=new ControlWrite(value,before,SystemClock.elapsedRealtime());
                     synchronized(controlsLock){
                         // A late completion from a closed session must not enter
@@ -782,8 +955,10 @@ final class BluetoothBackend extends Binder {
     }
     private boolean stemRouteLocal(BluetoothDevice device){
         boolean remoteOwner=handoff.remoteOwns(device.getAddress()),call=remoteCall(device);
+        AudioSource audio = audioSource(device.getAddress());
+        if (!audio.recognized()) return false;
         // An idle Mac remains the selected device; NONE is not a local takeover.
-        try{String source=audioSources.get(device.getAddress());String self=source==null||Routing.NO_SOURCE.equals(source)?null:localAddress();return StemConfig.localRoute(remoteOwner,call,source,self);}
+        try{String source=audio.address();String self=source==null||Routing.NO_SOURCE.equals(source)?null:localAddress();return StemConfig.localRoute(remoteOwner,call,source,self);}
         catch(IOException ignored){return false;}
     }
     boolean stemPacket(byte[] bytes,int length,BluetoothDevice device,BluetoothSocket reader){
@@ -854,15 +1029,30 @@ final class BluetoothBackend extends Binder {
         long[] s=NativeBridge.status();return s[0]!=0&&s[1]!=0&&s[3]>0;
     }
     private void routeFailure(BluetoothDevice device,Exception e){routeNotices.put(device.getAddress(),"多设备协同："+e.getMessage());module.error("Smart Routing operation failed",e);}
+    private boolean canSendToPeer(String address,String self,String target,BluetoothSocket expected){
+        if(expected==null||sessions.get(address)!=expected||self.equals(target))return false;
+        var records=peerRecords.getOrDefault(address,java.util.List.of());
+        return !Routing.localRoleLost(self,records)
+                &&records.stream().anyMatch(peer->peer.active()&&target.equals(peer.address()));
+    }
     private void announce(BluetoothDevice device){
         if(!multiActive())return;
         routingWorker.execute(()->{
             try{
-                if(!multiActive())return;String self=localAddress();java.util.List<String> current=peers.getOrDefault(device.getAddress(),java.util.List.of());
-                announced.removeIf(key->key.startsWith(device.getAddress()+"/")&&!current.contains(key.substring(key.indexOf('/')+1)));
-                for(String target:current)if(!self.equals(target)){
-                    String key=device.getAddress()+"/"+target;if(!announced.add(key))continue;
-                    try{sendFrames(device,Routing.streamingInfo(self,target,reportLocalMedia(device.getAddress(),self)),Routing.introduce(self,target));module.info("TiPi peer introduction sent");}
+                if(!multiActive())return;
+                String address=device.getAddress(),self=localAddress();
+                BluetoothSocket expected=sessions.get(address);
+                var records=peerRecords.getOrDefault(address,java.util.List.of());
+                if(expected==null)return;
+                var current=Routing.localRoleLost(self,records)?List.<String>of():Routing.activePeers(self,records);
+                announced.removeIf(key->key.startsWith(address+"/")&&!current.contains(key.substring(key.indexOf('/')+1)));
+                for(String target:current){
+                    String key=address+"/"+target;if(!announced.add(key))continue;
+                    try{
+                        sendFrames(device,()->multiActive()&&canSendToPeer(address,self,target,expected),
+                                Routing.streamingInfo(self,target,reportLocalMedia(address,self)),Routing.introduce(self,target));
+                        module.info("TiPi peer introduction sent");
+                    }
                     catch(Exception e){announced.remove(key);throw e;}
                 }
             }catch(Exception e){routeFailure(device,e);}
@@ -874,12 +1064,26 @@ final class BluetoothBackend extends Binder {
     }
     private void sendFrames(BluetoothDevice device,java.util.function.BooleanSupplier valid,Runnable beforeWrite,byte[]...frames)throws Exception{
         synchronized(commandLock){
-            BluetoothSocket socket=socket(device);Handler worker=(Handler)Reflect.field(manager,"mWorkerHandler");
+            BluetoothSocket socket=socket(device);Handler worker=(Handler)airPodsField(manager,HostTargets.EXT_MANAGER_WORKER);
             java.util.concurrent.CompletableFuture<Void> sent=new java.util.concurrent.CompletableFuture<>();
             if(worker==null||!worker.post(()->{
                 try{if(sent.isCancelled())return;
                     if(socket(device)!=socket||sessions.get(device.getAddress())!=socket||!valid.getAsBoolean())throw new IOException("控制连接或切换任务已变化");
-                    OutputStream out=socket.getOutputStream();synchronized(out){beforeWrite.run();for(byte[] frame:frames){if(!valid.getAsBoolean())throw new IOException("音频切换已取消");out.write(frame);}out.flush();}sent.complete(null);}
+                    OutputStream out=socket.getOutputStream();
+                    synchronized(out){
+                        if(sent.isCancelled())return;
+                        if(sessions.get(device.getAddress())!=socket||!valid.getAsBoolean())
+                            throw new IOException("控制连接或切换任务已变化");
+                        beforeWrite.run();
+                        for(byte[] frame:frames){
+                            if(sent.isCancelled())return;
+                            if(sessions.get(device.getAddress())!=socket||!valid.getAsBoolean())
+                                throw new IOException("控制连接或切换任务已变化");
+                            out.write(frame);
+                        }
+                        out.flush();
+                    }
+                    sent.complete(null);}
                 catch(Exception e){sent.completeExceptionally(e);}
             }))throw new IOException("原生工作线程已停止");
             try{sent.get(2,java.util.concurrent.TimeUnit.SECONDS);}
@@ -888,7 +1092,7 @@ final class BluetoothBackend extends Binder {
     }
     private void requestState(BluetoothDevice device, long delay) {
         try {
-            Handler worker=(Handler)Reflect.field(manager,"mWorkerHandler");BluetoothSocket expected=socket(device);
+            Handler worker=(Handler)airPodsField(manager,HostTargets.EXT_MANAGER_WORKER);BluetoothSocket expected=socket(device);
             if(worker!=null)worker.postDelayed(()->{
                 try { if(socket(device)!=expected)return;OutputStream out=expected.getOutputStream();synchronized(out){out.write(Protocol.requestState());out.flush();} }
                 catch(Exception ignored){}
@@ -905,7 +1109,7 @@ final class BluetoothBackend extends Binder {
         Object current = manager;
         if (current == null) return;
         try {
-            Handler worker = (Handler) Reflect.field(current, "mWorkerHandler");
+            Handler worker = (Handler) airPodsField(current, HostTargets.EXT_MANAGER_WORKER);
             if (worker != null) worker.post(() -> {
                 if (sessions.get(device.getAddress()) != expected || !expected.isConnected()) return;
                 try { task.run(current); }
@@ -915,18 +1119,34 @@ final class BluetoothBackend extends Binder {
             module.error("AirPods case battery worker unavailable", e);
         }
     }
-    private synchronized AttChannel channel(BluetoothDevice device) throws Exception {
-        socket(device);
-        long[] identity = nativeLoaded ? NativeBridge.status() : null;
-        if (identity == null || identity[0] == 0 || identity[1] == 0 || identity[3] == 0) throw new IOException("尚未确认 Apple 身份已提交。启用后请重启蓝牙，再连接耳机");
-        AttChannel existing = channels.get(device.getAddress());
-        if (existing != null && existing.alive()) return existing;
-        if (existing != null) existing.close();
-        AttChannel created = new AttChannel(device); channels.put(device.getAddress(), created); return created;
+    private AttChannel channel(BluetoothDevice device) throws Exception {
+        String address = device.getAddress();
+        synchronized (attConnectLock) {
+            BluetoothSocket expected = socket(device);
+            long[] identity = nativeLoaded ? NativeBridge.status() : null;
+            if (identity == null || identity[0] == 0 || identity[1] == 0 || identity[3] == 0)
+                throw new IOException("尚未确认 Apple 身份已提交。启用后请重启蓝牙，再连接耳机");
+            AttChannel existing = channels.get(address);
+            if (existing != null && existing.alive()) return existing;
+            if (existing != null) existing.close();
+            // The ATT connect may take several seconds. Keep the AACP reader
+            // and lifecycle free to process Bluetooth state during that wait.
+            AttChannel created = new AttChannel(device);
+            try {
+                synchronized (this) {
+                    if (socket(device) != expected) throw new IOException("耳机连接已变化，请重新读取");
+                    channels.put(address, created);
+                }
+                return created;
+            } catch (Exception e) {
+                created.close();
+                throw e;
+            }
+        }
     }
     private Bundle status(String address) {
         Bundle result = new Bundle(); result.putBoolean("manager", manager != null);
-        result.putInt("controlConfirmationVersion",1);result.putInt("routingVersion",2);result.putInt("handoffNoticeVersion",2);result.putInt("gameReturnVersion",6);
+        result.putInt("controlConfirmationVersion",1);result.putInt("routingVersion",3);result.putInt("handoffNoticeVersion",2);result.putInt("gameReturnVersion",6);
         result.putInt("listeningModeNoticeVersion",1);
         result.putInt("advancedControlsVersion",2);
         result.putInt("headMotionVersion",4);
@@ -955,8 +1175,12 @@ final class BluetoothBackend extends Binder {
                 result.putLong("controlReadyAt", SystemClock.elapsedRealtime());
                 if(requested.add(address))requestState(device,100);
             }
-            catch (Exception e) { result.putString("channelDetail", e.getMessage());BluetoothSocket previous=sessions.get(address);if(previous!=null)sessionClosed(device,previous); }
+            catch (Exception e) { result.putString("channelDetail", e.getMessage()); }
+            List<Routing.Peer> records;
+            AudioSource source;
             synchronized(controlsLock){
+                records = peerRecords.getOrDefault(address, List.of());
+                source = audioSource(address);
                 Map<Integer,Control> observed=states.getOrDefault(address,Map.of());
                 Bundle controls=new Bundle(),pending=new Bundle(),updates=new Bundle();
                 for(var e:observed.entrySet())controls.putByteArray(Integer.toHexString(e.getKey()),e.getValue().value.clone());
@@ -976,16 +1200,22 @@ final class BluetoothBackend extends Binder {
             result.putIntArray("stemActions",savedStem(address).values());
             result.putBundle("headMotion",headMotion.status(address));
             StemBinding binding=stemBindings.get(address);result.putBoolean("stemReady",binding!=null&&binding.socket==sessions.get(address));
-            result.putStringArray("peers", peers.getOrDefault(address, java.util.List.of()).toArray(new String[0]));
-            result.putString("audioSource", audioSources.get(address));
-            result.putInt("audioSourceType",sourceTypes.getOrDefault(address,0));
-            result.putString("selectedAudioHost",Routing.selectedHost(peerRecords.getOrDefault(address,java.util.List.of())));
+            result.putStringArray("peers", records.stream().map(Routing.Peer::address).toArray(String[]::new));
+            result.putBoolean("audioSourceKnown", source.reported() && source.recognized());
+            result.putString("audioSource", source.recognized() ? source.address() : null);
+            result.putInt("audioSourceType", source.type());
+            result.putString("selectedAudioHost",Routing.selectedHost(records));
             Bundle types=new Bundle();for(var e:peerTypes.getOrDefault(address,Map.of()).entrySet())types.putString(e.getKey(),e.getValue());result.putBundle("peerTypes",types);
             result.putString("routeNotice",routeNotices.get(address));
             result.putBoolean("remoteAudioOwner",handoff.remoteOwns(address));
             GameReturnState game=gameReturns.get(address);result.putBoolean("gameReturnPending",game!=null&&game.pending());
             result.putBoolean("gameReturning",game!=null&&game.returning());
-            try { result.putString("selfAddress", localAddress()); } catch (IOException ignored) {}
+            try {
+                String self=localAddress();
+                result.putString("selfAddress",self);
+                List<String> active = Routing.localRoleLost(self, records) ? List.of() : Routing.activePeers(self, records);
+                result.putStringArray("activeRoutingPeers",active.toArray(new String[0]));
+            } catch (IOException ignored) {}
         }
         return result;
     }
@@ -1104,13 +1334,82 @@ final class BluetoothBackend extends Binder {
         return value == null ? -1 : value[0] & 255;
     }
 
+    private boolean outputPending() {
+        CompletableFuture<Bundle> pending = outputSelection;
+        return pending != null && !pending.isDone();
+    }
+
+    private Bundle selectMediaOutput(Bundle request) throws Exception {
+        long token = request.getLong("token");
+        if (token <= 0) throw new IllegalArgumentException("缺少音频选择请求");
+        String action = request.getString("action", "select");
+        if (action.equals("cancel")) {
+            routingWorker.execute(() -> {
+                if (token < outputToken) return;
+                outputToken = token;
+                if (outputPending()) outputSelection.cancel(false);
+            });
+            return new Bundle();
+        }
+        if (!action.equals("select")) throw new IllegalArgumentException("未知的音频选择操作");
+        String address = request.getString("address");
+        if (!BluetoothAdapter.checkBluetoothAddress(address)) throw new IOException("无效的耳机地址");
+        BluetoothDevice target = device(address);
+        if (!AudioLinks.pairedAirPods(target)) throw new IOException("请先配对 AirPods");
+        CompletableFuture<Bundle> result = new CompletableFuture<>();
+        routingWorker.execute(() -> {
+            if (result.isDone()) return;
+            if (token <= outputToken) {
+                result.cancel(false);
+                return;
+            }
+            outputToken = token;
+            if (outputPending()) outputSelection.cancel(false);
+            outputSelection = result;
+            pendingPlayback = null;
+            for (Claim claim : claims.values()) {
+                if (!claim.automatic) continue;
+                claim.result.cancel(false);
+                handoff.cancel(claim.ticket);
+            }
+            module.info("Media picker requested AirPods reconnect");
+            prepareMediaOutput(target, result, SystemClock.elapsedRealtime() + OUTPUT_SELECT_MS);
+        });
+        try { return result.get(OUTPUT_SELECT_MS + 1500, TimeUnit.MILLISECONDS); }
+        finally { if (!result.isDone()) result.cancel(false); }
+    }
+
+    private void prepareMediaOutput(BluetoothDevice target, CompletableFuture<Bundle> result, long deadline) {
+        if (result.isDone()) return;
+        if (context.checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT) != android.content.pm.PackageManager.PERMISSION_GRANTED
+                || target.getBondState() != BluetoothDevice.BOND_BONDED || !BluetoothAdapter.getDefaultAdapter().isEnabled()
+                || SystemClock.elapsedRealtime() >= deadline) {
+            result.completeExceptionally(new IOException("等待 AirPods 媒体输出超时"));
+            return;
+        }
+        if (target.getAddress().equals(spatial.mediaAddress())) {
+            Bundle selected = new Bundle();
+            selected.putBoolean("selected", true);
+            result.complete(selected);
+            module.info("Media picker confirmed AirPods as system output");
+            return;
+        }
+        try {
+            AudioLinks.prepare(context, target, () -> !result.isDone()).whenComplete((ready, error) -> {
+                if (result.isDone()) return;
+                if (error != null) result.completeExceptionally(error);
+                else routingWorker.schedule(() -> prepareMediaOutput(target, result, deadline), 250, TimeUnit.MILLISECONDS);
+            });
+        } catch (RuntimeException e) { result.completeExceptionally(e); }
+    }
+
     @Override protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) {
         if (code == INTERFACE_TRANSACTION) { reply.writeString(BridgeClient.DESCRIPTOR); return true; }
-        if (code < BridgeClient.STATUS || code > BridgeClient.QUICK_AUDIO) return false;
+        if (code < BridgeClient.STATUS || code > BridgeClient.MEDIA_OUTPUT) return false;
         data.enforceInterface(BridgeClient.DESCRIPTOR);
         Context c = context;
         int caller = Binder.getCallingUid();
-        if (c == null || !(code == BridgeClient.QUICK_AUDIO
+        if (c == null || !(code == BridgeClient.QUICK_AUDIO || code == BridgeClient.MEDIA_OUTPUT
                 ? isSystemPackageUid(c, "com.android.systemui", caller) : mayControl(c, caller))) {
             throw new SecurityException("Untrusted Bluetooth bridge caller");
         }
@@ -1183,15 +1482,15 @@ final class BluetoothBackend extends Binder {
                     String key=request.containsKey("autoGameReturn")?"autoGameReturn":request.containsKey("autoMedia")?"autoMedia":"multipoint";
                     boolean value=request.getBoolean(key.equals("multipoint")?"enabled":key);
                     if(!c.getSharedPreferences("colorpods",0).edit().putBoolean(key,value).commit())throw new IOException("无法保存设置");
-                    if(!value){for(Claim claim:claims.values())if(key.equals("multipoint")||key.equals("autoGameReturn")&&claim.gameReturn||key.equals("autoMedia")&&claim.automatic&&!claim.gameReturn){claim.result.cancel(false);handoff.cancel(claim.device.getAddress());}if(key.equals("multipoint")){for(String target:sessions.keySet())handoff.cancel(target);validationClaims.clear();}}
+                    if(!value){for(Claim claim:claims.values())if(key.equals("multipoint")||key.equals("autoGameReturn")&&claim.gameReturn||key.equals("autoMedia")&&claim.automatic&&!claim.gameReturn){claim.result.cancel(false);handoff.cancel(claim.ticket);}if(key.equals("multipoint")){for(String target:sessions.keySet())handoff.cancel(target);validationClaims.clear();}}
                     if(!value&&!key.equals("autoMedia"))gameReturns.values().forEach(GameReturnState::disconnected);
                     if(value&&key.equals("autoGameReturn"))routingWorker.execute(()->{
                         try{
                             String self=localAddress();
                             for(String target:sessions.keySet()){
-                                int type=sourceTypes.getOrDefault(target,0);
-                                if(type!=1&&!handoff.remoteOwns(target)&&!handoff.claiming(target)
-                                        &&Routing.locallySelected(self,audioSources.get(target),type,peerRecords.getOrDefault(target,java.util.List.of())))
+                                AudioSource source = audioSource(target);
+                                if(source.recognized()&&source.type()!=AudioSource.CALL&&!handoff.remoteOwns(target)&&!handoff.claiming(target)
+                                        &&Routing.locallySelected(self,source.address(),source.type(),peerRecords.getOrDefault(target,List.of())))
                                     gameReturns.computeIfAbsent(target,k->new GameReturnState()).selectedLocalIdle();
                             }
                         }catch(IOException ignored){}
@@ -1214,6 +1513,7 @@ final class BluetoothBackend extends Binder {
                 }
                 case BridgeClient.SPATIAL -> result=spatial.command(address,request);
                 case BridgeClient.QUICK_AUDIO -> result = quickAudio(request);
+                case BridgeClient.MEDIA_OUTPUT -> result = selectMediaOutput(request);
                 case BridgeClient.HEAD_MOTION -> {
                     device(address); // Validate the address before reading/saving device-specific state.
                     String action=request.getString("action", "");
@@ -1236,7 +1536,18 @@ final class BluetoothBackend extends Binder {
                     HandoffNotice.Event event=state==null||!multiActive()?null:state.pending(id,now);
                     if(event!=null){result.putBoolean("available",true);result.putBoolean("remote",event.remote());result.putLong("noticeId",event.id());
                         result.putLong("expiresAt",event.at()+HandoffNotice.MAX_AGE_MS);
-                        result.putString("source",event.source());result.putString("title",event.remote()?HandoffNotice.title(peerTypes.getOrDefault(address,Map.of()).get(event.source())):"已切回此手机");}
+                        result.putBoolean("canUndo",state.undoable(event.id(),now)!=null&&handoff.remoteOwns(address));
+                        result.putString("source",event.source());
+                        String title=switch(event.type()){
+                            case LOCAL -> "已切回此手机";
+                            case DISCONNECTED -> "耳机已断开连接";
+                            case REMOTE -> {
+                                String kind=state.disconnectedPeerKind(event);
+                                if(kind==null)kind=peerTypes.getOrDefault(address,Map.of()).get(event.source());
+                                yield HandoffNotice.title(kind);
+                            }
+                        };
+                        result.putString("title",title);}
                 }
             }
         } catch (Exception e) {
@@ -1259,9 +1570,10 @@ final class BluetoothBackend extends Binder {
         final boolean routeOnly;
         final int audioUid;
         final GameReturnState.Target game;
+        final MediaStartMonitor.Start reconnect;
         final long gameReturnId;
         final HandoffState.Ticket ticket;
-        final PlaybackSessions.Session<android.media.session.MediaController> playbackSession;
+        PlaybackSessions.Session<android.media.session.MediaController> playbackSession;
         volatile BluetoothSocket socket;
         java.util.List<android.media.session.MediaController> paused=java.util.List.of();
         long before,deadline;
@@ -1273,17 +1585,23 @@ final class BluetoothBackend extends Binder {
         final AudioRebuildWindow audioWindow=new AudioRebuildWindow();
         Claim(BluetoothDevice device,Bundle request,android.media.session.MediaController player,
               java.util.concurrent.CompletableFuture<Bundle> result,String self,HandoffState.Ticket ticket,GameReturnState.Target game,
-              PlaybackSessions.Session<android.media.session.MediaController> playbackSession){
+              PlaybackSessions.Session<android.media.session.MediaController> playbackSession,
+              MediaStartMonitor.Start reconnect){
             this.device=device;this.request=request;this.player=player;this.result=result;this.self=self;this.ticket=ticket;automatic=request.getBoolean("automatic");
             this.playbackSession=playbackSession;
             gameReturn=request.getBoolean("gameReturn");gameReturnId=request.getLong("gameReturnId");
-            this.game=game;audioUid=game!=null?game.uid():request.getInt("audioUid",-1);routeOnly=game!=null||request.getBoolean("audioOnly");
+            this.game=game;this.reconnect=reconnect;
+            audioUid=game!=null?game.uid():reconnect!=null?reconnect.uid():request.getInt("audioUid",-1);
+            routeOnly=reconnect!=null||game!=null||request.getBoolean("audioOnly");
         }
     }
     private java.util.concurrent.CompletableFuture<Bundle> queueRoute(BluetoothDevice device,Bundle request,android.media.session.MediaController player){
         return queueRoute(device,request,player,null);
     }
     private java.util.concurrent.CompletableFuture<Bundle> queueRoute(BluetoothDevice device,Bundle request,android.media.session.MediaController player,GameReturnState.Target foregroundGame){
+        return queueRoute(device,request,player,foregroundGame,null);
+    }
+    private java.util.concurrent.CompletableFuture<Bundle> queueRoute(BluetoothDevice device,Bundle request,android.media.session.MediaController player,GameReturnState.Target foregroundGame,MediaStartMonitor.Start reconnect){
         var result=new java.util.concurrent.CompletableFuture<Bundle>();
         routingWorker.execute(()->{
             if(result.isCancelled())return;
@@ -1304,9 +1622,11 @@ final class BluetoothBackend extends Binder {
                 boolean gameReturn=request.getBoolean("gameReturn");
                 String address=device.getAddress(),self=automatic?localAddress():null;
                 BluetoothSocket expected=sessions.get(address);
-                if(automatic&&!(gameReturn?autoGameReturn():autoMedia()))throw new IOException("自动切换已关闭");
-                if(automatic&&!canAutomaticallySwitch(address,self,expected,gameReturn))
+                if(automatic&&(outputPending()||!(gameReturn?autoGameReturn():autoMedia())))throw new IOException("自动切换已取消");
+                if(automatic&&reconnect==null&&!canAutomaticallySwitch(address,self,expected,gameReturn))
                     throw new IOException("耳机尚未确认空闲，已保留当前音频");
+                if(reconnect!=null&&(!playbackStillActive(reconnect)||!AudioLinks.usingBuiltInOutput(context)))
+                    throw new IOException("已停止播放或已选择其他音频输出");
                 if(gameReturn){
                     GameReturnState state=gameState(device);
                     if(!autoGameReturn()||!state.current(request.getLong("gameReturnId"))||!state.returning()||!gameStillActive(state))throw new IOException("游戏自动返回条件已变化");
@@ -1318,31 +1638,34 @@ final class BluetoothBackend extends Binder {
                 if(game!=null&&autoGameReturn())gameGuard(device).arm(game,SystemClock.elapsedRealtime());
                 if(request.containsKey("noticeId")){
                     HandoffNotice state=handoffNotices.get(device.getAddress());
-                    HandoffNotice.Event event=state==null?null:state.current(request.getLong("noticeId"),SystemClock.elapsedRealtime());
-                    if(event==null||!event.remote()||!handoff.remoteOwns(device.getAddress()))
+                    HandoffNotice.Event event=state==null?null:state.undoable(request.getLong("noticeId"),SystemClock.elapsedRealtime());
+                    if(event==null||!handoff.remoteOwns(device.getAddress()))
                         throw new IOException("音频来源已变化，请重新选择设备");
                     request.putString("target",event.source());request.putBoolean("reverse",true);
                 }
                 Claim old=claims.get(address);
-                if(old==null&&automatic&&!gameReturn&&!needsReclaim(device))throw new IOException("耳机已在本机播放");
+                if(old==null&&automatic&&reconnect==null&&!gameReturn&&!needsReclaim(device))throw new IOException("耳机已在本机播放");
                 if(old!=null){if(automatic&&!old.gameReturn){result.completeExceptionally(new IOException("音频切换正在进行"));return;}old.result.cancel(false);}
                 if(!gameReturn){gameState(device).cancel();if(game==null)gameGuard(device).cancel();}
                 validationClaims.remove(address);
-                Claim claim=new Claim(device,request,player,result,self,handoff.beginClaim(address),game,pausedSessions.capture(address));
-                if(automatic)claim.socket=expected;
+                Claim claim=new Claim(device,request,player,result,self,handoff.beginClaim(address),game,
+                        automatic&&reconnect==null?pausedSessions.capture(address):null,reconnect);
+                if(automatic&&reconnect==null){
+                    claim.socket=expected;
+                    claim.playing=true;
+                }
                 claims.put(address,claim);
-                claim.playing=claim.routeOnly||claim.automatic||MediaPlayback.playing(context)||MediaPlayback.resumable(pausedSessions.paused(claim.playbackSession));
-                if(!claim.routeOnly&&!claim.automatic)claim.paused=pausedSessions.paused(claim.playbackSession);
                 module.info("Route transaction started: generation="+claim.ticket.generation()+" automatic="+claim.automatic+" gameReturn="+claim.gameReturn+" routeOnly="+claim.routeOnly+" audioUid="+claim.audioUid);
                 routingWorker.schedule(()->{if(claims.get(address)==claim)finish(claim,new IOException("音频切换未在期限内完成"));},25,java.util.concurrent.TimeUnit.SECONDS);
-                if(automatic){
+                if(automatic&&reconnect==null){
                     // Allow briefly idle sources to settle before pausing a player or claiming ownership.
                     routingWorker.schedule(()->startClaim(claim,expected),gameReturn?0:AUTOMATIC_SETTLE_MS,java.util.concurrent.TimeUnit.MILLISECONDS);
                     return;
                 }
                 mediaRecoveryWorker.execute(()->{
                     try{ensureControl(device,()->valid(claim),12000,true,false);BluetoothSocket connected=socket(device);
-                        routingWorker.execute(()->startClaim(claim,connected));
+                        long readyBy=SystemClock.elapsedRealtime()+3000;
+                        routingWorker.execute(()->startManualClaim(claim,connected,readyBy));
                     }catch(Exception e){routingWorker.execute(()->finish(claim,e));}
                 });
             }catch(Exception e){result.completeExceptionally(e);}
@@ -1353,11 +1676,32 @@ final class BluetoothBackend extends Binder {
         claim.socket=socket;claim.phase=2;claim.deadline=SystemClock.elapsedRealtime()+3000;
         step(claim);
     }
+    private void startManualClaim(Claim claim,BluetoothSocket expected,long deadline){
+        String address=claim.device.getAddress();
+        if(!valid(claim)){
+            finish(claim,new IOException("切换已因连接或播放状态变化取消"));
+            return;
+        }
+        BluetoothSocket ready=sessions.get(address);
+        if(ready==expected&&expected.isConnected()){
+            claim.playbackSession=pausedSessions.capture(address);
+            if(!claim.routeOnly)claim.paused=pausedSessions.paused(claim.playbackSession);
+            claim.playing=claim.routeOnly||MediaPlayback.playing(context)||MediaPlayback.resumable(claim.paused);
+            startClaim(claim,expected);
+            return;
+        }
+        if(ready!=null||!expected.isConnected()||SystemClock.elapsedRealtime()>=deadline){
+            finish(claim,new IOException("控制连接已变化，请重试切换"));
+            return;
+        }
+        routingWorker.schedule(()->startManualClaim(claim,expected,deadline),100,java.util.concurrent.TimeUnit.MILLISECONDS);
+    }
     private boolean valid(Claim c){
         String address=c.device.getAddress();
         return !c.result.isDone()&&claims.get(address)==c&&handoff.claiming(c.ticket)&&multiActive()
-            &&(!c.automatic||(c.gameReturn?autoGameReturn():autoMedia())&&canAutomaticallySwitch(address,c.self,c.socket,c.gameReturn))
-            &&(c.routeOnly||pausedSessions.current(c.playbackSession))
+            &&(!c.automatic||!outputPending()&&(c.gameReturn?autoGameReturn():autoMedia())
+                &&(c.reconnect!=null?!remoteCall(c.device):canAutomaticallySwitch(address,c.self,c.socket,c.gameReturn)))
+            &&(c.routeOnly||c.playbackSession==null||pausedSessions.current(c.playbackSession))
             &&(!c.gameReturn||gameState(c.device).current(c.gameReturnId))
             &&(!c.routeOnly||routeAudioValid(c))
             &&(c.socket==null||sessions.get(address)==c.socket&&c.socket.isConnected());
@@ -1369,18 +1713,21 @@ final class BluetoothBackend extends Binder {
             long now=SystemClock.elapsedRealtime();String address=c.device.getAddress(),self=c.automatic?c.self:localAddress();
             if(c.phase==2){
                 if(peerTakingOver(address,self)){if(now>=c.deadline)throw new IOException("另一台设备正在切换音频，请稍后重试");later(c);return;}
-                String source=audioSources.get(address);
-                var records=peerRecords.getOrDefault(address,java.util.List.of());
-                var candidates=records.stream().filter(p->!p.address().equals(self)&&p.role()!=0).map(Routing.Peer::address).collect(java.util.stream.Collectors.toList());
-                if(c.automatic&&!c.gameReturn&&Routing.locallySelected(self,source,sourceTypes.getOrDefault(address,0),records)){
+                AudioSource source = audioSource(address);
+                var records=peerRecords.get(address);
+                if(records==null||Routing.localRoleLost(self,records)){
+                    if(now>=c.deadline)throw new IOException("耳机尚未确认本机的多设备连接");
+                    later(c);return;
+                }
+                var candidates=Routing.activePeers(self,records);
+                if(c.automatic&&c.reconnect==null&&!c.gameReturn&&Routing.locallySelected(self,source.address(),source.type(),records)){
                     handoff.retainLocal(c.ticket);
                     throw new IOException("耳机已选中本机");
                 }
-                String target=Routing.target(self,c.request.getString("target"),source,records);
+                String requested=c.request.getString("target");
+                String target=Routing.target(self,requested,source.recognized()?source.address():null,records);
                 if(target==null&&now<c.deadline){later(c);return;}
-                if(target!=null&&!candidates.contains(target))throw new IOException("所选设备已断开");
                 if(target==null&&!candidates.isEmpty())throw new IOException("多个设备在线，尚未确认当前音频来源");
-                if(target==null&&!c.automatic)throw new IOException("第二台设备尚未发现");
                 if(!c.routeOnly){
                     if(c.pauseGate==null){
                         boolean pauseSent=c.automatic&&target!=null;
@@ -1396,10 +1743,16 @@ final class BluetoothBackend extends Binder {
                     if(action==PlaybackPauseGate.Action.PAUSE)mediaAction(c,()->MediaPlayback.pauseAgain(c.paused));
                     if(action!=PlaybackPauseGate.Action.READY){later(c);return;}
                 }
-                sendFrames(c.device,()->valid(c)&&!peerTakingOver(address,self),()->{
+                sendFrames(c.device,()->valid(c)&&!peerTakingOver(address,self)
+                        &&!Routing.localRoleLost(self,peerRecords.getOrDefault(address,java.util.List.of())),()->{
                     synchronized(controlsLock){c.before=sequence;c.ownershipRequested=true;handoff.arm(c.ticket);}
                 },Routing.ownership(true));validated.add(c.socket);
-                if(target!=null)sendFrames(c.device,()->valid(c),Routing.streamingInfo(self,target,c.playing),Routing.showNearby(target),c.request.getBoolean("reverse")?Routing.reverse(target):Routing.takeOver(target));
+                if(target!=null&&canSendToPeer(address,self,target,c.socket)){
+                    boolean reversing=c.request.getBoolean("reverse")&&target.equals(requested);
+                    sendFrames(c.device,()->valid(c)&&canSendToPeer(address,self,target,c.socket),
+                            Routing.streamingInfo(self,target,c.playing),Routing.showNearby(target),
+                            reversing?Routing.reverse(target):Routing.takeOver(target));
+                }
                 requestState(c.device,500);c.phase=3;c.deadline=now+5000;
                 module.info("Route claimed: generation="+c.ticket.generation()+" peer="+(target!=null));
             }
@@ -1414,11 +1767,17 @@ final class BluetoothBackend extends Binder {
                     later(c);
                 }));return;
             }
-            Control owner=states.getOrDefault(address,Map.of()).get(6);
-            long ownerSequence=owner==null?0:owner.received,sourceSequence=sourceSequences.getOrDefault(address,0L);
-            int owns=owner==null?-1:owner.value[0];boolean local=self.equals(audioSources.get(address));
+            Control owner;
+            AudioSource source;
+            synchronized (controlsLock) {
+                owner = states.getOrDefault(address, Map.of()).get(6);
+                source = audioSource(address);
+            }
+            long ownerSequence = owner == null ? 0 : owner.received;
+            int owns = owner == null ? -1 : owner.value[0];
+            boolean local = self.equals(source.address());
             if(c.phase==4){
-                if(!HandoffConfirmation.selected(c.before,ownerSequence,owns,sourceSequence,local)){
+                if(!source.recognized() || !HandoffConfirmation.selected(c.before,ownerSequence,owns,source.sequence(),local)){
                     if(now>=c.deadline)throw new IOException("耳机尚未选中手机音频，保持暂停");later(c);return;
                 }
                 if(c.playing&&!c.routeOnly){
@@ -1444,9 +1803,9 @@ final class BluetoothBackend extends Binder {
                         }else later(c);
                     }));return;
                 }
-                boolean confirmed=c.routeOnly
-                        ?HandoffConfirmation.gameRoute(c.before,ownerSequence,owns,sourceSequence,local,sourceTypes.getOrDefault(address,0),Boolean.TRUE.equals(c.audioPrepared)&&c.streaming,routeAudioActive(c))
-                        :HandoffConfirmation.confirmed(c.before,ownerSequence,owns,sourceSequence,local,sourceTypes.getOrDefault(address,0),c.playing);
+                boolean confirmed=source.recognized() && (c.routeOnly
+                        ?HandoffConfirmation.gameRoute(c.before,ownerSequence,owns,source.sequence(),local,source.type(),Boolean.TRUE.equals(c.audioPrepared)&&c.streaming,routeAudioActive(c))
+                        :HandoffConfirmation.confirmed(c.before,ownerSequence,owns,source.sequence(),local,source.type(),c.playing));
                 if(confirmed){finish(c,null);return;}
                 if(now>=c.deadline)throw new IOException("耳机未确认手机媒体来源，保持暂停");
                 later(c);
@@ -1470,13 +1829,13 @@ final class BluetoothBackend extends Binder {
         if(success){mediaReported.put(address,c.playing);pausedSessions.clear(c.playbackSession);routeNotices.remove(address);
             routingWorker.execute(()->restoreStem(c.device,c.socket));
             HandoffNotice notice=handoffNotices.computeIfAbsent(address,k->new HandoffNotice());
-            queueHandoffNotice(c.device,notice.selectedLocal(audioSources.get(address),SystemClock.elapsedRealtime()));
+            queueHandoffNotice(c.device,notice.selectedLocal(audioSource(address).address(),SystemClock.elapsedRealtime()));
             module.info((c.routeOnly?"Local live audio route confirmed: generation=":"Local MEDIA reclaim confirmed: generation=")+c.ticket.generation());Bundle result=status(address);result.putBoolean("routeConfirmed",true);result.putBoolean("audioReady",true);result.putBoolean("audioStreaming",c.streaming);result.putBoolean("routeOnly",c.routeOnly);c.result.complete(result);
         }else{
             if(error==null)error=new IOException("音频切换已取消");
             c.result.completeExceptionally(error);
-            if(remote!=null&&c.ownershipRequested&&pausedSessions.current(c.playbackSession))yieldAudio(c.device,remote,"切换未完成，音频已让回另一台设备",false);
-            else if(sessions.get(address)==c.socket&&pausedSessions.current(c.playbackSession)&&!handoff.claiming(address)&&!handoff.remoteOwns(address)){
+            if(remote!=null&&c.ownershipRequested&&c.playbackSession!=null&&pausedSessions.current(c.playbackSession))yieldAudio(c.device,remote,"切换未完成，音频已让回另一台设备",false);
+            else if(c.socket!=null&&sessions.get(address)==c.socket&&c.playbackSession!=null&&pausedSessions.current(c.playbackSession)&&!handoff.claiming(address)&&!handoff.remoteOwns(address)){
                 // Playback callbacks during a claim are suppressed. Publish the
                 // final paused state without releasing the retained local route.
                 mediaReported.remove(address);publishMediaState(c.device);

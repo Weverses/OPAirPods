@@ -30,14 +30,16 @@ public final class ColorPodsModule extends XposedModule {
     @Override public void onPackageReady(PackageReadyParam param) {
         String pkg = param.getPackageName();
         ClassLoader loader = param.getClassLoader();
-        if (pkg.equals("com.android.systemui")) {
-            try { QuickAudioPanel.install(this, loader); }
-            catch (Throwable e) { error("Quick Settings volume panel unavailable", e); }
-            return;
-        }
         String sourceDir = param.getApplicationInfo() == null ? null : param.getApplicationInfo().sourceDir;
         TargetCache.init(this, param.getApplicationInfo(), pkg);
-
+        if (pkg.equals("com.android.systemui")) {
+            DexKitHost.init(this, DexKitHost.SYSTEM_UI, loader, sourceDir);
+            try { QuickAudioPanel.install(this, loader); }
+            catch (Throwable e) { error("Quick Settings volume panel unavailable", e); }
+            try { HostMediaOutput.install(this, loader); }
+            catch (Throwable e) { error("Quick Settings media picker unavailable", e); }
+            return;
+        }
         if (pkg.equals("com.heytap.mydevices")) {
             DexKitHost.init(this, DexKitHost.MYDEVICES, loader, sourceDir);
             try { SpatialModePage.install(this,loader); }
@@ -50,6 +52,9 @@ public final class ColorPodsModule extends XposedModule {
             catch (Throwable e) { error("Handoff capsule adapter unavailable", e); }
         }
         if (!pkg.equals("com.android.bluetooth")) return;
+
+        DexKitHost.init(this, DexKitHost.BLUETOOTH, loader, sourceDir);
+        DexKitHost.init(this, DexKitHost.BLUETOOTH_EXT, loader, DexKitHost.BLUETOOTH_EXT_JAR);
 
         backend = new BluetoothBackend(this);
         try { backend.headMotion.calls.install(loader); }
@@ -83,7 +88,7 @@ public final class ColorPodsModule extends XposedModule {
 
         hookTarget(HostTargets.BT_STUB_ON_TRANSACT, loader, chain -> {
             int code = (int) chain.getArg(0) - BridgeClient.TRANSACTION_BASE;
-            if (code < BridgeClient.STATUS || code > BridgeClient.QUICK_AUDIO)
+            if (code < BridgeClient.STATUS || code > BridgeClient.MEDIA_OUTPUT)
                 return chain.proceed();
             Object receiver = chain.getThisObject();
             // The enhancer belongs to the OEM extension jar, which is added
@@ -108,16 +113,13 @@ public final class ColorPodsModule extends XposedModule {
         // The OEM factory adds the extension jar to its ClassLoader at runtime.
         // Observe that boundary, then install the manager hooks before any
         // AirPodsManager instance can be constructed.
-        hookTarget(HostTargets.BT_FACTORY_NEW_INSTANCE, loader, chain -> {
+        Method extensionLoader = HostTargets.methodOrNull(HostTargets.BT_FACTORY_NEW_INSTANCE, loader);
+        if (extensionLoader != null) hookTarget(HostTargets.BT_FACTORY_NEW_INSTANCE, loader, chain -> {
             Object result = chain.proceed();
             Object jar = chain.getArg(0);
-            if (!managerHooked && jar instanceof String && ((String) jar).contains("oplus_bluetooth")) {
-                Class<?> factory = HostTargets.typeOrNull(HostTargets.BT_FACTORY_CLASS, loader);
-                if (factory == null) {
-                    error("Bluetooth factory class unresolved", new ClassNotFoundException("Bluetooth factory"));
-                    return result;
-                }
-                ClassLoader hostLoader = factory.getClassLoader();
+            if (!managerHooked && DexKitHost.BLUETOOTH_EXT_JAR.equals(jar)) {
+                ClassLoader hostLoader = extensionLoader.getDeclaringClass().getClassLoader();
+                DexKitHost.init(this, DexKitHost.BLUETOOTH_EXT, hostLoader, DexKitHost.BLUETOOTH_EXT_JAR);
                 try { installManager(HostTargets.typeOrNull(HostTargets.EXT_MANAGER_CLASS, hostLoader)); }
                 catch (Throwable e) { error("AirPodsManager hook failed", e); }
             }
@@ -170,9 +172,15 @@ public final class ColorPodsModule extends XposedModule {
             var socket = (android.bluetooth.BluetoothSocket) chain.getArg(0);
             var device = (android.bluetooth.BluetoothDevice) chain.getArg(1);
             readerSocket.set(socket);
-            backend.sessionOpened(device, socket);
-            try { return chain.proceed(); }
-            finally { backend.sessionClosed(device, socket); readerSocket.remove(); }
+            try {
+                try { backend.sessionOpened(device, socket); }
+                catch (Throwable e) { error("AACP session observer failed to open", e); }
+                return chain.proceed();
+            } finally {
+                readerSocket.remove();
+                try { backend.sessionClosed(device, socket); }
+                catch (Throwable e) { error("AACP session observer failed to close", e); }
+            }
         });
         hookTarget(HostTargets.EXT_MEDIA_SEND_PLAY, host, chain -> {
             if (backend.suppressAutomaticPlay()) {
@@ -198,8 +206,11 @@ public final class ColorPodsModule extends XposedModule {
             return chain.proceed();
         });
         hookTarget(HostTargets.EXT_MANAGER_CLOSE, host, chain -> {
+            var device = (android.bluetooth.BluetoothDevice) chain.getArg(0);
+            var expected = backend.observedSocket(device);
             Object result = chain.proceed();
-            backend.disconnected((android.bluetooth.BluetoothDevice) chain.getArg(0));
+            try { backend.controlClosed(device, expected); }
+            catch (Throwable e) { error("AACP close observer failed", e); }
             return result;
         });
 

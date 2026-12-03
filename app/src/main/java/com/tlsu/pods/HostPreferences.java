@@ -271,8 +271,8 @@ final class HostPreferences {
         Object routing=category(routingPage,"cat_colorpods_routing","设备切换",0);
         multiRow=add(routing,"COUISwitchPreference","colorpods_multipoint","多设备协同");
         change(multiRow,value->{Bundle b=request();b.putBoolean("enabled",(Boolean)value);operation(BridgeClient.MULTIPOINT,b,r->{snapshot=r;});});
-        autoMediaRow=add(routing,"COUISwitchPreference","colorpods_auto_media","耳机空闲时自动切回");
-        summary(autoMediaRow,"手机开始播放且耳机空闲时自动切回，其他设备正在播放或通话时保留当前音频");
+        autoMediaRow=add(routing,"COUISwitchPreference","colorpods_auto_media","开始播放时自动切回");
+        summary(autoMediaRow,"本机扬声器开始播放时可重连已断开的 AirPods。耳机仍连着本机时，空闲才会自动切回");
         change(autoMediaRow,value->{Bundle b=request();b.putBoolean("autoMedia",(Boolean)value);operation(BridgeClient.MULTIPOINT,b,r->{snapshot=r;});});
         autoGameReturnRow=add(routing,"COUISwitchPreference","colorpods_auto_game_return","远端暂停后返回游戏");
         summary(autoGameReturnRow,"其他设备暂停后，自动切回仍在前台发声的游戏");
@@ -451,17 +451,20 @@ final class HostPreferences {
         boolean multi=snapshot.getBoolean("multipoint");checked(multiRow,multi);enabled(multiRow,identity!=null&&!busy);
         checked(autoMediaRow,snapshot.getBoolean("autoMedia",true));enabled(autoMediaRow,multi&&identity!=null&&!busy);
         checked(autoGameReturnRow,snapshot.getBoolean("autoGameReturn",false));enabled(autoGameReturnRow,multi&&identity!=null&&!busy);
-        String[] p=snapshot.getStringArray("peers");String self=snapshot.getString("selfAddress");ArrayList<String> targets=new ArrayList<>(),names=new ArrayList<>();Bundle types=snapshot.getBundle("peerTypes");if(types==null)types=Bundle.EMPTY;
+        String[] p=snapshot.getStringArray("activeRoutingPeers");if(p==null)p=snapshot.getStringArray("peers");String self=snapshot.getString("selfAddress");ArrayList<String> targets=new ArrayList<>(),names=new ArrayList<>();Bundle types=snapshot.getBundle("peerTypes");if(types==null)types=Bundle.EMPTY;
         if(p!=null)for(String peer:p)if(!peer.equals(self)){targets.add(peer);names.add(types.getString(peer,"另一台设备"));}
         entries(routeRow,names.toArray(new String[0]),targets.toArray(new String[0]));enabled(routeRow,multi&&attReady&&!busy&&!targets.isEmpty());
-        String source=snapshot.getString("audioSource");boolean idle=snapshot.getInt("audioSourceType")==0;
-        boolean otherSource=source!=null&&!source.equals(self)&&targets.contains(source)&&!idle;
+        String source=snapshot.getString("audioSource");
+        boolean sourceKnown=snapshot.getBoolean("audioSourceKnown",source!=null);
+        boolean idle=sourceKnown&&snapshot.getInt("audioSourceType")==0;
+        boolean otherSource=sourceKnown&&!idle&&source!=null&&!source.equals(self)&&targets.contains(source);
         String selected=snapshot.getString("selectedAudioHost");
         String idleRoute=selected==null?"空闲":"空闲（当前设备为"+(selected.equals(self)?"此手机":types.getString(selected,"另一台设备"))+"）";
+        String sourceLabel=sourceKnown?(idle?idleRoute:source!=null&&source.equals(self)?"此手机":types.getString(source,"另一台设备")):"尚未确认";
         String routeText=!connected&&!ready?"耳机未连接":targets.isEmpty()?"已连接此手机":"已发现：此手机、"+String.join("、",names);
-        routeText+="；音频："+(idle?idleRoute:source!=null&&source.equals(self)?"此手机":types.getString(source,"另一台设备"));
+        routeText+="；音频："+sourceLabel;
         if(snapshot.getString("routeNotice")!=null)routeText+="\n"+snapshot.getString("routeNotice");summary(routeStatus,routeText);enabled(reverseRow,multi&&attReady&&!busy&&otherSource);
-        summary(pageEntries.get("routing"),!multi?"未开启 · 在设备之间切换耳机音频":targets.isEmpty()?"已开启 · 尚未发现其他设备":idle?"已开启 · "+idleRoute:"音频来源："+(source!=null&&source.equals(self)?"此手机":types.getString(source,"另一台设备")));
+        summary(pageEntries.get("routing"),!multi?"未开启 · 在设备之间切换耳机音频":targets.isEmpty()?"已开启 · 尚未发现其他设备":idle?"已开启 · "+idleRoute:"音频来源："+sourceLabel);
     }
     private long updateAdaptiveStrength(boolean ready,Bundle controls,Bundle pending,Bundle updates,long now){
         Bundle update=updates.getBundle("2e");

@@ -17,8 +17,7 @@ import java.util.concurrent.TimeUnit;
  * Owns the native DexKit bridges used to resolve host targets.
  *
  * <p>A bridge holds a full dex index in native memory, so it is created lazily,
- * shared per host scope and released after an idle period. Only MyDevices
- * requires a dex index for its obfuscated symbols.</p>
+ * shared per host scope and released after an idle period.</p>
  *
  * <p>The module runs inside a host process, not as a normal installed app.
  * {@link System#loadLibrary(String)} may therefore miss the module's own
@@ -31,6 +30,8 @@ final class DexKitHost {
     static final String MYDEVICES = "mydevices";
     static final String BLUETOOTH = "bluetooth";
     static final String BLUETOOTH_EXT = "bluetooth-ext";
+    static final String SYSTEM_UI = "systemui";
+    static final String BLUETOOTH_EXT_JAR = "/system_ext/framework/oplus_bluetooth_common_ext.jar";
 
     private static final String TAG = "ColorPodsDexKit";
     private static final long IDLE_CLOSE_DELAY_MS = 5_000L;
@@ -56,7 +57,7 @@ final class DexKitHost {
             }
             Scope current = SCOPES.get(scope);
             if (current == null) {
-                SCOPES.put(scope, new Scope(loader, sourceDir));
+                SCOPES.put(scope, new Scope(loader, sourceDir, !MYDEVICES.equals(scope)));
             } else if (loader != null && current.loader != loader) {
                 // A different extension ClassLoader appeared: its dex index must
                 // be rebuilt, otherwise queries would search the previous jar.
@@ -74,7 +75,7 @@ final class DexKitHost {
         synchronized (LOCK) {
             Scope current = SCOPES.get(scope);
             if (current == null) {
-                SCOPES.put(scope, new Scope(loader, sourceDir));
+                SCOPES.put(scope, new Scope(loader, sourceDir, !MYDEVICES.equals(scope)));
             } else {
                 current.invalidate();
                 current.loader = loader;
@@ -116,6 +117,10 @@ final class DexKitHost {
             if (scope.bridge != null && scope.bridge.isValid()) return scope.bridge;
             scope.bridge = null;
             Throwable failure = null;
+            if (scope.preferArchive && scope.sourceDir != null) {
+                try { return scope.bridge = openArchive(scope.sourceDir); }
+                catch (Throwable t) { failure = t; }
+            }
             if (scope.loader != null) {
                 try {
                     DexKitBridge created = DexKitBridge.create(scope.loader, false);
@@ -124,16 +129,21 @@ final class DexKitHost {
                         return scope.bridge;
                     }
                     created.close();
-                } catch (Throwable t) { failure = t; }
-            }
-            if (scope.sourceDir != null) {
-                try {
-                    scope.bridge = configure(DexKitBridge.create(scope.sourceDir));
-                    return scope.bridge;
                 } catch (Throwable t) { if (failure == null) failure = t; else failure.addSuppressed(t); }
+            }
+            if (!scope.preferArchive && scope.sourceDir != null) {
+                try { return scope.bridge = openArchive(scope.sourceDir); }
+                catch (Throwable t) { if (failure == null) failure = t; else failure.addSuppressed(t); }
             }
             throw new IllegalStateException("DexKit bridge unavailable for " + scope, failure);
         }
+    }
+
+    private static DexKitBridge openArchive(String path) {
+        DexKitBridge opened = DexKitBridge.create(path);
+        if (opened.getDexNum() > 0) return configure(opened);
+        opened.close();
+        throw new IllegalStateException("No dex in " + path);
     }
 
     private static DexKitBridge configure(DexKitBridge bridge) {
@@ -190,12 +200,15 @@ final class DexKitHost {
     private static final class Scope {
         ClassLoader loader;
         String sourceDir;
+        final boolean preferArchive;
         DexKitBridge bridge;
         ScheduledFuture<?> pendingClose;
         int leases;
         long lastAccess = SystemClock.uptimeMillis();
 
-        Scope(ClassLoader loader, String sourceDir) { this.loader = loader; this.sourceDir = sourceDir; }
+        Scope(ClassLoader loader, String sourceDir, boolean preferArchive) {
+            this.loader = loader; this.sourceDir = sourceDir; this.preferArchive = preferArchive;
+        }
 
         void invalidate() {
             DexKitBridge current = bridge;

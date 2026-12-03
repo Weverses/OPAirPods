@@ -13,47 +13,47 @@ public class RoutingTest {
     }
 
     @Test public void macLivestreamKeepsAudioWhenAndroidStartsPlaying(){
-        assertFalse(Routing.canAutomaticallySwitch("self","mac",2,10,TWO_HOSTS,Map.of(),false));
-        assertFalse(Routing.canAutomaticallySwitch("self","mac",2,10,TWO_HOSTS,
+        assertFalse(Routing.canAutomaticallySwitch("self",new Routing.AudioSource("mac",2,10),TWO_HOSTS,Map.of(),false));
+        assertFalse(Routing.canAutomaticallySwitch("self",new Routing.AudioSource("mac",2,10),TWO_HOSTS,
                 Map.of("mac",playback("mac",false,100,11)),false));
     }
     @Test public void macPauseAllowsAutomaticSwitchButResumingCancelsIt(){
-        assertTrue(Routing.canAutomaticallySwitch("self",Routing.NO_SOURCE,0,11,TWO_HOSTS,Map.of(),false));
-        assertFalse(Routing.canAutomaticallySwitch("self","mac",2,10,TWO_HOSTS,
+        assertTrue(Routing.canAutomaticallySwitch("self",new Routing.AudioSource(Routing.NO_SOURCE,0,11),TWO_HOSTS,Map.of(),false));
+        assertFalse(Routing.canAutomaticallySwitch("self",new Routing.AudioSource("mac",2,10),TWO_HOSTS,
                 Map.of("mac",playback("mac",true,301,12)),false));
     }
     @Test public void gameReturnAcceptsAPauseNewerThanTheBorrowersMediaSource(){
         var paused=Map.of("mac",playback("mac",false,100,11));
-        assertTrue(Routing.canAutomaticallySwitch("self","mac",2,10,TWO_HOSTS,paused,true));
-        assertFalse(Routing.canAutomaticallySwitch("self","mac",2,12,TWO_HOSTS,paused,true));
-        assertFalse(Routing.canAutomaticallySwitch("self","mac",2,12,TWO_HOSTS,
+        assertTrue(Routing.canAutomaticallySwitch("self",new Routing.AudioSource("mac",2,10),TWO_HOSTS,paused,true));
+        assertFalse(Routing.canAutomaticallySwitch("self",new Routing.AudioSource("mac",2,12),TWO_HOSTS,paused,true));
+        assertFalse(Routing.canAutomaticallySwitch("self",new Routing.AudioSource("mac",2,12),TWO_HOSTS,
                 Map.of("mac",playback("mac",true,301,13)),true));
     }
     @Test public void aFreshPlaybackReportCanProtectTheRouteBeforeSourceChanges(){
         var starting=playback("mac",true,301,11);
-        assertFalse(Routing.canAutomaticallySwitch("self",Routing.NO_SOURCE,0,10,TWO_HOSTS,Map.of("mac",starting),false));
-        assertTrue(Routing.canAutomaticallySwitch("self",Routing.NO_SOURCE,0,12,TWO_HOSTS,Map.of("mac",starting),false));
+        assertFalse(Routing.canAutomaticallySwitch("self",new Routing.AudioSource(Routing.NO_SOURCE,0,10),TWO_HOSTS,Map.of("mac",starting),false));
+        assertTrue(Routing.canAutomaticallySwitch("self",new Routing.AudioSource(Routing.NO_SOURCE,0,12),TWO_HOSTS,Map.of("mac",starting),false));
     }
     @Test public void aPauseFromADifferentDeviceCannotReleaseTheActiveSource(){
-        assertFalse(Routing.canAutomaticallySwitch("self","mac",2,10,TWO_HOSTS,
+        assertFalse(Routing.canAutomaticallySwitch("self",new Routing.AudioSource("mac",2,10),TWO_HOSTS,
                 Map.of("ipad",playback("ipad",false,100,11)),true));
     }
     @Test public void remoteCallsAlwaysBlockAutomaticSwitch(){
-        assertFalse(Routing.canAutomaticallySwitch("self","mac",1,10,TWO_HOSTS,
+        assertFalse(Routing.canAutomaticallySwitch("self",new Routing.AudioSource("mac",1,10),TWO_HOSTS,
                 Map.of("mac",playback("mac",false,100,11)),true));
-        assertFalse(Routing.canAutomaticallySwitch("self",Routing.NO_SOURCE,0,12,TWO_HOSTS,
+        assertFalse(Routing.canAutomaticallySwitch("self",new Routing.AudioSource(Routing.NO_SOURCE,0,12),TWO_HOSTS,
                 Map.of("mac",playback("mac",true,501,11)),false));
     }
     @Test public void reconnectRequiresFreshEvidenceOfAnIdleRoute(){
-        assertFalse(Routing.canAutomaticallySwitch("self",null,0,0,null,Map.of(),false));
-        assertFalse(Routing.canAutomaticallySwitch("self",null,0,0,TWO_HOSTS,Map.of(),false));
-        assertTrue(Routing.canAutomaticallySwitch("self",null,0,0,TWO_HOSTS,
+        assertFalse(Routing.canAutomaticallySwitch("self",Routing.AudioSource.UNREPORTED,null,Map.of(),false));
+        assertFalse(Routing.canAutomaticallySwitch("self",Routing.AudioSource.UNREPORTED,TWO_HOSTS,Map.of(),false));
+        assertTrue(Routing.canAutomaticallySwitch("self",Routing.AudioSource.UNREPORTED,TWO_HOSTS,
                 Map.of("mac",playback("mac",false,100,1)),false));
-        assertTrue(Routing.canAutomaticallySwitch("self",Routing.NO_SOURCE,0,1,TWO_HOSTS,Map.of(),false));
+        assertTrue(Routing.canAutomaticallySwitch("self",new Routing.AudioSource(Routing.NO_SOURCE,0,1),TWO_HOSTS,Map.of(),false));
     }
     @Test public void disconnectedDevicesDoNotBlockTheCurrentRoute(){
         var records=List.of(new Routing.Peer("self",2,4),new Routing.Peer("ipad",0,1));
-        assertTrue(Routing.canAutomaticallySwitch("self",null,0,0,records,
+        assertTrue(Routing.canAutomaticallySwitch("self",Routing.AudioSource.UNREPORTED,records,
                 Map.of("ipad",playback("ipad",true,501,1)),false));
     }
 
@@ -63,10 +63,34 @@ public class RoutingTest {
         assertEquals("phone",Routing.target("self",null,"phone",peers));
         assertEquals("phone",Routing.target("self","phone","mac",peers));
     }
-    @Test public void anInactiveThirdHostCannotBecomeTheTakeoverTarget(){
-        var peers=java.util.List.of(new Routing.Peer("phone",0,3),new Routing.Peer("mac",2,1));
+    @Test public void manualReturnFallsBackFromAnOfflineNoticePeerToTheCurrentSource(){
+        var peers=List.of(new Routing.Peer("phone",0,3),new Routing.Peer("mac",2,1));
         assertEquals("mac",Routing.target("self",null,"phone",peers));
-        assertThrows(IllegalArgumentException.class,()->Routing.target("self","phone",null,peers));
+        var severalPeers=List.of(peers.get(0),peers.get(1),new Routing.Peer("ipad",2,1));
+        assertEquals("mac",Routing.target("self","phone","mac",severalPeers));
+        assertNull(Routing.target("self","phone",Routing.NO_SOURCE,severalPeers));
+        assertNull(Routing.target("self","phone",null,List.of(new Routing.Peer("phone",0,3))));
+    }
+    @Test public void offlinePeersAreExcludedFromAnnouncementsAndCannotBlockAClaim(){
+        var offline=new Routing.Peer("phone",0,0x11);
+        var peers=List.of(new Routing.Peer("self",2,4),offline,new Routing.Peer("mac",2,3));
+        assertEquals(List.of("mac"),Routing.activePeers("self",peers));
+        assertFalse(offline.takingOver());
+        assertTrue(new Routing.Peer("mac",2,0x11).takingOver());
+    }
+    @Test public void losingTheLocalTipiRoleBlocksAnAutomaticClaimBeforeTheSocketCloses(){
+        var peers=List.of(new Routing.Peer("self",0,4),new Routing.Peer("mac",2,3));
+        assertTrue(Routing.localRoleLost("self",peers));
+        assertFalse(Routing.canAutomaticallySwitch("self",new Routing.AudioSource(Routing.NO_SOURCE,0,10),peers,Map.of(),false));
+    }
+    @Test public void unknownSourceBlocksBothKindsOfAutomaticSwitchUntilARecognizedReport(){
+        var paused=Map.of("mac",playback("mac",false,100,12));
+        var unknownWhenIdle=new Routing.AudioSource(Routing.NO_SOURCE,0xf1,11);
+        var unknownWhenLocal=new Routing.AudioSource("self",0xf1,11);
+        assertFalse(Routing.canAutomaticallySwitch("self",unknownWhenIdle,TWO_HOSTS,paused,false));
+        assertFalse(Routing.canAutomaticallySwitch("self",unknownWhenLocal,TWO_HOSTS,paused,true));
+        var idle=new Routing.AudioSource(Routing.NO_SOURCE,Routing.AudioSource.NONE,13);
+        assertTrue(Routing.canAutomaticallySwitch("self",idle,TWO_HOSTS,paused,false));
     }
     @Test public void multipleIdleHostsNeedDiscoveryInsteadOfAnArbitraryFirstTarget(){
         var peers=java.util.List.of(new Routing.Peer("phone",2,1),new Routing.Peer("mac",2,1));
@@ -134,8 +158,8 @@ public class RoutingTest {
     @Test public void truncatedPeerListsNeverExposePartialAddresses() {
         byte[] packet=new byte[17];packet[0]=4;packet[2]=4;packet[4]=0x2e;packet[8]=1;
         for(int i=0;i<6;i++)packet[9+i]=(byte)(i+1);
-        assertEquals("01:02:03:04:05:06",Routing.peers(packet,17).get(0));
-        for(int n=0;n<17;n++){final int size=n;assertThrows(IllegalArgumentException.class,()->Routing.peers(packet,size));}
-        packet[8]=(byte)255;assertThrows(IllegalArgumentException.class,()->Routing.peers(packet,17));
+        assertEquals("01:02:03:04:05:06",Routing.peerRecords(packet,17).get(0).address());
+        for(int n=0;n<17;n++){final int size=n;assertThrows(IllegalArgumentException.class,()->Routing.peerRecords(packet,size));}
+        packet[8]=(byte)255;assertThrows(IllegalArgumentException.class,()->Routing.peerRecords(packet,17));
     }
 }

@@ -41,6 +41,7 @@ final class HandoffState {
     synchronized Ticket beginClaim(String address){State s=state(address);if(!s.claiming)s.restoreRemote=s.remote;else if(s.selected)s.restoreRemote=false;s.claiming=true;s.armed=false;s.selected=false;s.remote=false;return new Ticket(address,++s.generation);}
     synchronized void arm(Ticket ticket){if(claiming(ticket)){State s=state(ticket.address());s.armed=true;s.selected=false;}}
     synchronized void cancel(String address){State s=state(address);if(s.claiming)s.remote=s.restoreRemote&&!s.selected;s.claiming=false;s.selected=false;s.generation++;}
+    synchronized void cancel(Ticket ticket){if(claiming(ticket))cancel(ticket.address());}
     synchronized boolean claiming(String address){return state(address).claiming;}
     synchronized boolean claiming(Ticket ticket){State s=state(ticket.address());return s.claiming&&s.generation==ticket.generation();}
     synchronized Ticket finishClaim(String address,boolean success){

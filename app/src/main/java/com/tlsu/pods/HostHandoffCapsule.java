@@ -216,7 +216,7 @@ final class HostHandoffCapsule {
             Class<?> type=Class.forName("com.oplus.mydevices.domain.entities.linkage.CapsuleType",true,loader);
             Class<?> info=Class.forName("com.oplus.mydevices.domain.entities.linkage.CapsuleInfo",true,loader);
             Object card=info.getConstructor(String.class,String.class,String.class,String.class,String.class,String.class,type,String.class,List.class,Integer.class)
-                .newInstance(cardId,model,address,icon,name,content,type.getField(event.getBoolean("remote")?"SET_ACTIVE":"CONNECTED").get(null),"",List.of(),Integer.valueOf(1));
+                .newInstance(cardId,model,address,icon,name,content,type.getField(event.getBoolean("canUndo",event.getBoolean("remote"))?"SET_ACTIVE":"CONNECTED").get(null),"",List.of(),Integer.valueOf(1));
             Method start=target(HostTargets.UI_CAPSULE_START);
             Class<?> callbackType=start.getParameterTypes()[1];
             // The host forwards the system's asynchronous decision through a

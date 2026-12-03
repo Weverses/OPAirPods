@@ -13,6 +13,7 @@ import org.luckypray.dexkit.result.FieldData;
 import org.luckypray.dexkit.result.MethodData;
 
 import java.lang.reflect.Field;
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
@@ -40,7 +41,6 @@ final class HostTargets {
     private static final String TAG = "ColorPodsTargets";
 
     // ---- Bluetooth process -------------------------------------------------
-    static final String BT_FACTORY_CLASS = "bt.factory.class";
     static final String BT_FACTORY_NEW_INSTANCE = "bt.factory.newInstance";
     static final String BT_STUB_ON_TRANSACT = "bt.stub.onTransact";
     static final String BT_HFP_AT_RESPONSE = "bt.hfp.atResponseStringNative";
@@ -67,6 +67,11 @@ final class HostTargets {
     static final String EXT_REMOTE_WEAR_NOTIFY = "ext.remote.notifyWearStatusChanged";
     static final String EXT_MANAGER_POD_STATUS = "ext.manager.updatePodStatus";
     static final String EXT_MANAGER_INSTANCE = "ext.manager.instance";
+    static final String EXT_MANAGER_CONTEXT = "ext.manager.context";
+    static final String EXT_MANAGER_WORKER = "ext.manager.worker";
+    static final String EXT_MANAGER_SOCKET = "ext.manager.socket";
+    static final String EXT_MANAGER_RECONNECT = "ext.manager.reconnect";
+    static final String EXT_MANAGER_IDENTIFY = "ext.manager.identify";
     static final String EXT_MEDIA_CLASS = "ext.media.class";
     static final String EXT_MEDIA_SEND_PLAY = "ext.media.sendPlay";
     static final String EXT_MEDIA_SEND_PAUSE = "ext.media.sendPause";
@@ -124,10 +129,8 @@ final class HostTargets {
 
     private static final String MANAGER = "com.oplus.bluetooth.feature.airpods.AirPodsManager";
     private static final String MEDIA = "com.oplus.bluetooth.feature.airpods.AirPodsMediaController";
-    private static final String FACTORY = "com.oplus.bluetooth.common.OplusBTFactory";
     private static final String STUB = "android.bluetooth.IOplusBluetooth$Stub";
     private static final String HFP = "com.android.bluetooth.hfp.HeadsetNativeInterface";
-    private static final String ENHANCER = "com.oplus.bluetooth.btservice.AdapterServiceEnhancer";
     private static final String ADAPTER_SERVICE = "com.android.bluetooth.btservice.AdapterService";
     private static final String FRAGMENT = "com.heytap.mydevices.plugin.airpods.ui.AirpodsSettingPreferencesFragment";
     private static final String ACTIVITY = "com.heytap.mydevices.plugin.airpods.ui.AirpodsSettingActivity";
@@ -144,12 +147,9 @@ final class HostTargets {
     static {
         // Named OEM and Android symbols are resolved directly. These do not
         // need a dex scan; inherited lifecycle methods are found in superclasses.
-        directClass(BT_FACTORY_CLASS, DexKitHost.BLUETOOTH, FACTORY);
-        directMethod(BT_FACTORY_NEW_INSTANCE, DexKitHost.BLUETOOTH, FACTORY, "newInstance", new String[]{"java.lang.String", "java.lang.String"}, "java.lang.Object", 1);
         directMethod(BT_STUB_ON_TRANSACT, DexKitHost.BLUETOOTH, STUB, "onTransact", new String[]{"int", "android.os.Parcel", "android.os.Parcel", "int"}, "boolean", 0);
         directMethod(BT_HFP_AT_RESPONSE, DexKitHost.BLUETOOTH, HFP, "atResponseStringNative", new String[]{"java.lang.String", "[B"}, "boolean", 0);
         directMethod(BT_AVRCP_MEDIA_KEY, DexKitHost.BLUETOOTH, "com.android.bluetooth.avrcp.AvrcpNativeInterface", "sendMediaKeyEvent", new String[]{"java.lang.String", "int", "boolean"}, "void", 0);
-        directClass(BT_ENHANCER_CLASS, DexKitHost.BLUETOOTH, ENHANCER);
         directClass(BT_ADAPTER_SERVICE_CLASS, DexKitHost.BLUETOOTH, ADAPTER_SERVICE);
         directField(BT_ADAPTER_SERVICE_FIELD, DexKitHost.BLUETOOTH, ADAPTER_SERVICE, "sAdapterService", ADAPTER_SERVICE);
         directMethod(APP_ATTACH, DexKitHost.BLUETOOTH, "android.app.Application", "attach", new String[]{"android.content.Context"}, "void", 0);
@@ -159,11 +159,7 @@ final class HostTargets {
         directMethod(BT_CALL_ADDED, DexKitHost.BLUETOOTH, inCall, "onCallAdded", new String[]{"android.telecom.Call"}, "void", 0);
         directMethod(BT_CALL_REMOVED, DexKitHost.BLUETOOTH, inCall, "onCallRemoved", new String[]{"android.telecom.Call"}, "void", 0);
 
-        directClass(EXT_MANAGER_CLASS, DexKitHost.BLUETOOTH_EXT, MANAGER);
-        directMethod(EXT_MANAGER_PARSE, DexKitHost.BLUETOOTH_EXT, MANAGER, "parseAirPodsPacket", new String[]{"[B", "int", "android.bluetooth.BluetoothDevice"}, "void", 0);
-        directMethod(EXT_MANAGER_HANDLE, DexKitHost.BLUETOOTH_EXT, MANAGER, "handleAirPodsSocket", new String[]{"android.bluetooth.BluetoothSocket", "android.bluetooth.BluetoothDevice"}, "void", 0);
-        directMethod(EXT_MANAGER_CLOSE, DexKitHost.BLUETOOTH_EXT, MANAGER, "closeSocketForDevice", new String[]{"android.bluetooth.BluetoothDevice"}, "void", 0);
-        directMethod(EXT_MANAGER_CONNECT, DexKitHost.BLUETOOTH_EXT, MANAGER, "connectToAirPodsSocket", new String[]{"android.bluetooth.BluetoothDevice"}, "void", 0);
+        AirPodsConnectionTargets.register();
         directMethod(EXT_MANAGER_BATTERY_UPDATE, DexKitHost.BLUETOOTH_EXT, MANAGER, "updateBatteryInfo", new String[]{"android.bluetooth.BluetoothDevice", "boolean", "int", "int", "int", "int", "int", "int"}, "void", 0);
         directMethod(EXT_MANAGER_BATTERY_GET, DexKitHost.BLUETOOTH_EXT, MANAGER, "getBatteryInfo", new String[]{"android.bluetooth.BluetoothDevice"}, "[I", 0);
         directMethod(EXT_MANAGER_BATTERY_NOTIFY, DexKitHost.BLUETOOTH_EXT, MANAGER, "notifyBatteryLevelChanged", new String[]{"android.bluetooth.BluetoothDevice", "[I"}, "void", 0);
@@ -172,7 +168,6 @@ final class HostTargets {
         directMethod(EXT_REMOTE_BATTERY_NOTIFY, DexKitHost.BLUETOOTH_EXT, remoteDevices, "notifyBatteryLevelChanged", new String[]{"android.bluetooth.BluetoothDevice", "[I"}, "void", 0);
         directMethod(EXT_REMOTE_WEAR_NOTIFY, DexKitHost.BLUETOOTH_EXT, remoteDevices, "notifyWearStatusChanged", new String[]{"android.bluetooth.BluetoothDevice", "int", "int"}, "void", 0);
         directMethod(EXT_MANAGER_POD_STATUS, DexKitHost.BLUETOOTH_EXT, MANAGER, "updatePodStatus", new String[]{"android.bluetooth.BluetoothDevice", "int", "int"}, "void", 0);
-        directField(EXT_MANAGER_INSTANCE, DexKitHost.BLUETOOTH_EXT, MANAGER, "sInstance", MANAGER);
         directClass(EXT_MEDIA_CLASS, DexKitHost.BLUETOOTH_EXT, MEDIA);
         directMethod(EXT_MEDIA_SEND_PLAY, DexKitHost.BLUETOOTH_EXT, MEDIA, "sendPlay", NONE, "void", 0);
         directMethod(EXT_MEDIA_SEND_PAUSE, DexKitHost.BLUETOOTH_EXT, MEDIA, "sendPause", new String[]{"boolean"}, "void", 0);
@@ -294,6 +289,7 @@ final class HostTargets {
         PreferenceTargets.register();
         NavigationTargets.register();
         CapsuleTargets.register();
+        MediaOutputTargets.register();
     }
 
     // ------------------------------------------------------------------ API
@@ -311,6 +307,11 @@ final class HostTargets {
     static Field fieldOrNull(String key, ClassLoader loader) {
         Object value = resolve(key, loader);
         return value instanceof Field ? (Field) value : null;
+    }
+
+    static Constructor<?> constructorOrNull(String key, ClassLoader loader) {
+        Object value = resolve(key, loader);
+        return value instanceof Constructor<?> constructor ? constructor : null;
     }
 
     /** Resolved member name, for call sites that still use runtime reflection. */
@@ -331,6 +332,8 @@ final class HostTargets {
         Spec spec = SPECS.get(key);
         return spec != null && spec.query != null;
     }
+
+    static String scopeOf(String key) { return SPECS.get(key).scope; }
 
     private static String javaName(String name) {
         if (name == null) return "";
@@ -368,7 +371,7 @@ final class HostTargets {
                 List<?> hits = DexKitHost.with(spec.scope, spec.query::find);
                 List<Object> candidates = new ArrayList<>();
                 for (Object hit : hits) {
-                    Object value = materialize(hit, loader);
+                    Object value = materialize(hit, loader, spec.kind);
                     if (spec.accepts(value) && !containsSame(candidates, value)) candidates.add(value);
                 }
                 Object preferred = candidates.size() == 1 ? candidates.get(0) : null;
@@ -395,6 +398,7 @@ final class HostTargets {
         if (!persist) return;
         TargetCache.Descriptor descriptor;
         if (value instanceof Method) descriptor = TargetCache.Descriptor.ofMethod((Method) value);
+        else if (value instanceof Constructor<?> ctor) descriptor = TargetCache.Descriptor.ofConstructor(ctor);
         else if (value instanceof Field) descriptor = TargetCache.Descriptor.ofField((Field) value);
         else if (value instanceof Class) descriptor = TargetCache.Descriptor.ofClass((Class<?>) value);
         else return;
@@ -406,8 +410,13 @@ final class HostTargets {
         return false;
     }
 
-    private static Object materialize(Object hit, ClassLoader loader) throws Exception {
+    private static Object materialize(Object hit, ClassLoader loader, Kind kind) throws Exception {
         if (hit instanceof MethodData) {
+            if (kind == Kind.CONSTRUCTOR) {
+                Constructor<?> ctor = ((MethodData) hit).getConstructorInstance(loader);
+                ctor.setAccessible(true);
+                return ctor;
+            }
             Method method = ((MethodData) hit).getMethodInstance(loader);
             method.setAccessible(true);
             return method;
@@ -581,12 +590,24 @@ final class HostTargets {
         return results;
     }
 
-    private enum Kind { CLASS, METHOD, FIELD }
+    private enum Kind { CLASS, CONSTRUCTOR, METHOD, FIELD }
 
     interface Query { List<?> find(DexKitBridge bridge) throws Exception; }
 
     static void fingerprintMethod(String key, String[] params, String result, Query query) {
-        method(key, DexKitHost.MYDEVICES, null, null, params, result, 0, false, query);
+        fingerprintMethod(key, DexKitHost.MYDEVICES, params, result, 0, query);
+    }
+
+    static void fingerprintMethod(String key, String scope, String[] params, String result, int staticMode, Query query) {
+        method(key, scope, null, null, params, result, staticMode, false, query);
+    }
+
+    static void fingerprintClass(String key, String scope, Query query) {
+        clazz(key, scope, null, false, query);
+    }
+
+    static void fingerprintConstructor(String key, String scope, String[] params, Query query) {
+        SPECS.put(key, new Spec(key, scope, Kind.CONSTRUCTOR, null, null, params, null, -1, false, query, null));
     }
 
     static void fingerprintStaticMethod(String key, String[] params, String result, Query query) {
@@ -594,7 +615,11 @@ final class HostTargets {
     }
 
     static void fingerprintField(String key, String type, Query query) {
-        field(key, DexKitHost.MYDEVICES, null, null, type, false, query);
+        fingerprintField(key, DexKitHost.MYDEVICES, type, query);
+    }
+
+    static void fingerprintField(String key, String scope, String type, Query query) {
+        field(key, scope, null, null, type, false, query);
     }
 
     /** Runs the production query without loading or initializing any host class. */
@@ -637,6 +662,8 @@ final class HostTargets {
             switch (kind) {
                 case CLASS:
                     return value instanceof Class;
+                case CONSTRUCTOR:
+                    return value instanceof Constructor<?> ctor && acceptsParams(ctor.getParameterTypes());
                 case FIELD:
                     if (!(value instanceof Field)) return false;
                     Field field = (Field) value;
@@ -647,17 +674,17 @@ final class HostTargets {
                     Method method = (Method) value;
                     if (staticMode == 1 && !Modifier.isStatic(method.getModifiers())) return false;
                     if (staticMode == 0 && Modifier.isStatic(method.getModifiers())) return false;
-                    if (params.length > 0 || requireExactSignature()) {
-                        List<String> actual = TargetCache.Descriptor.typeNames(method.getParameterTypes());
-                        if (actual.size() != params.length) return false;
-                        for (int i = 0; i < params.length; i++)
-                            if (params[i] != null && !params[i].equals(actual.get(i))) return false;
-                    }
-                    return ret == null || matchesType(method.getReturnType().getName(), ret);
+                    return acceptsParams(method.getParameterTypes()) && matchesType(method.getReturnType().getName(), ret);
             }
         }
 
-        private boolean requireExactSignature() { return kind == Kind.METHOD; }
+        private boolean acceptsParams(Class<?>[] types) {
+            List<String> actual = TargetCache.Descriptor.typeNames(types);
+            if (actual.size() != params.length) return false;
+            for (int i = 0; i < params.length; i++)
+                if (params[i] != null && !params[i].equals(actual.get(i))) return false;
+            return true;
+        }
 
         private boolean matchesType(String actual, String expected) {
             return expected == null || expected.equals(actual);

@@ -51,7 +51,7 @@ final class TargetCache {
     static String token() { return token; }
 
     private static String scoped(String key) {
-        File ext = new File("/system_ext/framework/oplus_bluetooth_common_ext.jar");
+        File ext = new File(DexKitHost.BLUETOOTH_EXT_JAR);
         String extVersion = key.startsWith(DexKitHost.BLUETOOTH_EXT + ":")
                 ? ":" + ext.length() + ":" + ext.lastModified() : "";
         return "fingerprints-v4|" + token + extVersion + "|" + key;

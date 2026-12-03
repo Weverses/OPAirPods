@@ -6,6 +6,21 @@ import static org.junit.Assert.assertTrue;
 import org.junit.Test;
 
 public class HostTargetsTest {
+    @Test public void reconnectTargetsUseTheirOwnHostFingerprintScopes() {
+        for (String key : new String[]{MediaOutputTargets.LIST, MediaOutputTargets.CONNECT,
+                MediaOutputTargets.CONSTRUCTOR, MediaOutputTargets.LOCAL, MediaOutputTargets.CACHED_DEVICE}) {
+            assertTrue(key, HostTargets.hasFingerprint(key));
+            org.junit.Assert.assertEquals(DexKitHost.SYSTEM_UI, HostTargets.scopeOf(key));
+        }
+        for (String key : new String[]{HostTargets.EXT_MANAGER_CLASS, HostTargets.EXT_MANAGER_HANDLE,
+                HostTargets.EXT_MANAGER_PARSE, HostTargets.EXT_MANAGER_RECONNECT, HostTargets.EXT_MANAGER_SOCKET,
+                HostTargets.BT_ENHANCER_CLASS}) {
+            assertTrue(key, HostTargets.hasFingerprint(key));
+            org.junit.Assert.assertEquals(DexKitHost.BLUETOOTH_EXT, HostTargets.scopeOf(key));
+        }
+        assertTrue(HostTargets.hasFingerprint(HostTargets.BT_FACTORY_NEW_INSTANCE));
+        org.junit.Assert.assertEquals(DexKitHost.BLUETOOTH, HostTargets.scopeOf(HostTargets.BT_FACTORY_NEW_INSTANCE));
+    }
     @Test public void obfuscatedTargetsUseDexKitOnly() {
         for (String key : new String[]{
                 HostTargets.UI_SUBPAGE_CLASS,

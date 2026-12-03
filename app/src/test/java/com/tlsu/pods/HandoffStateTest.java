@@ -124,6 +124,17 @@ public class HandoffStateTest {
         assertFalse(s.claiming(old));assertTrue(s.remoteOwns("buds"));var next=s.beginClaim("buds");
         assertNull(s.finishClaim(old,false));assertTrue(s.claiming(next));
     }
+    @Test public void cancellingAnOldTicketDoesNotCancelItsReplacement(){
+        HandoffState state = new HandoffState();
+        state.remote("buds");
+        var old = state.beginClaim("buds");
+        var current = state.beginClaim("buds");
+        state.cancel(old);
+        assertTrue(state.claiming(current));
+        state.cancel(current);
+        assertFalse(state.claiming(current));
+        assertTrue(state.remoteOwns("buds"));
+    }
     @Test public void anOwnershipAckAloneCannotEraseAnObservedRemoteSource(){
         HandoffState s=new HandoffState();s.remote("buds");s.ownership("buds",1);
         assertTrue(s.remoteOwns("buds"));s.source("buds",true,2);assertFalse(s.remoteOwns("buds"));

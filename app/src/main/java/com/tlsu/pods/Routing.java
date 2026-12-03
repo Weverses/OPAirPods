@@ -18,14 +18,6 @@ final class Routing {
         for (int i=0;i<6;i++) { if(i>0)out.append(':'); out.append(String.format(Locale.ROOT,"%02X",data[offset+(reverse?5-i:i)]&255)); }
         return out.toString();
     }
-    static List<String> peers(byte[] data, int n) {
-        if (!header(data,n) || data[4]!=0x2e || n<9) throw new IllegalArgumentException("Truncated TiPi header");
-        int count=data[8]&255;
-        if (count>8 || 9+count*8>n) throw new IllegalArgumentException("Truncated TiPi records");
-        List<String> result=new ArrayList<>();
-        for(int i=0;i<count;i++) result.add(mac(data,9+i*8,false));
-        return result;
-    }
     private static byte[] reversedMac(String mac) {
         if(mac==null || !mac.matches("(?i)([0-9a-f]{2}:){5}[0-9a-f]{2}")) throw new IllegalArgumentException("无效的设备地址");
         String[] parts=mac.split(":"); byte[] out=new byte[6];
@@ -51,11 +43,28 @@ final class Routing {
     static byte[] showNearby(String target){return frame(target,dict("SmartRoutingKeyShowNearbyUI",true,"localscore",301,"reason","Hijackv2","audioRoutingScore",301,"audioRoutingSetOwnershipToFalse",true,"remotescore",301));}
     static byte[] reverse(String target){return frame(target,dict("audioRoutingSetOwnershipToFalse",true,"audioRoutingShowReverseUI",true,"reason","ReverseBannerTapped"));}
     static byte[] ownership(boolean own){return new byte[]{4,0,4,0,9,0,6,(byte)(own?1:0),0,0,0};}
-    record Peer(String address,int role,int state){boolean takingOver(){return state>=0x10&&(state&2)==0&&state!=0x15;}}
+    record Peer(String address,int role,int state){
+        boolean active(){return role!=0;}
+        boolean takingOver(){return active()&&state>=0x10&&(state&2)==0&&state!=0x15;}
+    }
+    record AudioSource(String address, int type, long sequence) {
+        static final int NONE = 0, CALL = 1, MEDIA = 2;
+        static final AudioSource UNREPORTED = new AudioSource(null, NONE, 0);
+
+        boolean recognized() { return type == NONE || type == CALL || type == MEDIA; }
+        boolean reported() { return sequence > 0; }
+    }
+    static boolean localRoleLost(String self,List<Peer> records){
+        return records.stream().anyMatch(peer->self.equals(peer.address())&&!peer.active());
+    }
+    static List<String> activePeers(String self,List<Peer> records){
+        return records.stream().filter(peer->peer.active()&&!self.equals(peer.address())).map(Peer::address)
+                .collect(java.util.stream.Collectors.toList());
+    }
     static String selectedHost(List<Peer> records) {
         String owner = null;
         for (Peer peer : records) {
-            if (peer.role() == 0 || (peer.state() & 2) == 0) continue;
+            if (!peer.active() || (peer.state() & 2) == 0) continue;
             if (owner != null) return null;
             owner = peer.address();
         }
@@ -65,7 +74,7 @@ final class Routing {
         if (type != 0 && source != null) return !self.equals(source);
         if (remoteOwns) return true;
         if (locallySelected(self, source, type, records)) return false;
-        return records.stream().anyMatch(peer -> peer.role() != 0 && !self.equals(peer.address()));
+        return records.stream().anyMatch(peer -> peer.active() && !self.equals(peer.address()));
     }
     static boolean locallySelected(String self, String source, int type, List<Peer> records) {
         if (type != 0 && source != null) return self.equals(source);
@@ -74,15 +83,25 @@ final class Routing {
         return self.equals(owner == null ? source : owner);
     }
     static String target(String self,String requested,String source,List<Peer> records){
-        var active=records.stream().filter(p->!p.address().equals(self)&&p.role()!=0).collect(java.util.stream.Collectors.toList());
-        if(requested!=null){if(active.stream().noneMatch(p->p.address().equals(requested)))throw new IllegalArgumentException("所选设备已断开");return requested;}
+        var active=records.stream().filter(p->!p.address().equals(self)&&p.active()).collect(java.util.stream.Collectors.toList());
+        // Returning audio always selects this Android device. The requested
+        // peer is the intended recipient of Reverse, and may have gone away.
+        if(requested!=null&&active.stream().anyMatch(p->p.address().equals(requested)))return requested;
         if(source!=null&&active.stream().anyMatch(p->p.address().equals(source)))return source;
         String owner=selectedHost(active);
         if(owner!=null)return owner;
         return active.size()==1?active.get(0).address():null;
     }
     static List<Peer> peerRecords(byte[] data,int n){
-        peers(data,n);List<Peer> result=new ArrayList<>();for(int i=0;i<(data[8]&255);i++){int at=9+i*8;result.add(new Peer(mac(data,at,false),data[at+6]&255,data[at+7]&255));}return result;
+        if (!header(data,n) || data[4]!=0x2e || n<9) throw new IllegalArgumentException("Truncated TiPi header");
+        int count = data[8] & 255;
+        if (count > 8 || 9 + count * 8 > n) throw new IllegalArgumentException("Truncated TiPi records");
+        List<Peer> records = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            int at = 9 + i * 8;
+            records.add(new Peer(mac(data, at, false), data[at + 6] & 255, data[at + 7] & 255));
+        }
+        return List.copyOf(records);
     }
     record Message(String sender,String kind,boolean relinquish,boolean reversed,boolean showNearby,Boolean playing,Integer category){
         boolean decisive(){return Boolean.FALSE.equals(playing)||Boolean.TRUE.equals(playing)&&category!=null&&category>100;}
@@ -90,20 +109,22 @@ final class Routing {
     }
     record PeerPlayback(Message message, long sequence) {}
 
-    static boolean canAutomaticallySwitch(String self, String source, int type, long sourceSequence,
+    static boolean canAutomaticallySwitch(String self, AudioSource audio,
                                           List<Peer> records, java.util.Map<String, PeerPlayback> playback,
                                           boolean returningToGame) {
-        if (records == null) return false;
-        if (type != 0 && !self.equals(source)) {
+        if (!audio.recognized() || records == null || localRoleLost(self, records)) return false;
+        String source = audio.address();
+        long sourceSequence = audio.sequence();
+        if (audio.type() != AudioSource.NONE && !self.equals(source)) {
             // The game return already debounces a peer's pause. Ordinary starts
             // wait for the earbuds to release the active source.
-            if (!returningToGame || type != 2 || source == null) return false;
+            if (!returningToGame || audio.type() != AudioSource.MEDIA || source == null) return false;
             PeerPlayback report = playback.get(source);
             if (report == null || report.sequence() <= sourceSequence
                     || !Boolean.FALSE.equals(report.message().playing())) return false;
         }
         for (Peer peer : records) {
-            if (peer.role() == 0 || self.equals(peer.address())) continue;
+            if (!peer.active() || self.equals(peer.address())) continue;
             PeerPlayback report = playback.get(peer.address());
             if (report != null && (report.message().call() || report.sequence() > sourceSequence
                     && Boolean.TRUE.equals(report.message().playing()))) return false;

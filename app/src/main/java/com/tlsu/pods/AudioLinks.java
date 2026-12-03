@@ -5,6 +5,10 @@ import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothProfile;
 import android.content.Context;
+import android.media.AudioAttributes;
+import android.media.AudioDeviceInfo;
+import android.media.AudioManager;
+import android.os.ParcelUuid;
 import java.io.IOException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -12,7 +16,27 @@ import java.util.concurrent.TimeUnit;
 /** Reconnect/select audio without modifying the user's connection policies.
  * Remote handoff never disconnects these profiles in the native integration. */
 final class AudioLinks {
+    private static final ParcelUuid AIRPODS = ParcelUuid.fromString("74ec2172-0bad-4d01-8f77-997b2be0722a");
+    private static final AudioAttributes MEDIA = new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build();
     private AudioLinks() {}
+
+    static boolean pairedAirPods(BluetoothDevice device) {
+        try {
+            if (device == null || device.getBondState() != BluetoothDevice.BOND_BONDED) return false;
+            ParcelUuid[] uuids = device.getUuids();
+            if (uuids != null) for (ParcelUuid uuid : uuids) if (AIRPODS.equals(uuid)) return true;
+        } catch (SecurityException ignored) {}
+        return false;
+    }
+
+    static boolean usingBuiltInOutput(Context context) {
+        AudioManager audio = context.getSystemService(AudioManager.class);
+        if (audio == null) return false;
+        var outputs = audio.getAudioDevicesForAttributes(MEDIA);
+        return !outputs.isEmpty() && outputs.stream().allMatch(device ->
+                device.getType() == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                        || device.getType() == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE);
+    }
     /** One nonblocking media-route step. Recheck cancellation inside the profile
      * callback, where the actual side effect happens, not just at submission. */
     static CompletableFuture<Boolean> prepare(Context context,BluetoothDevice device,java.util.function.BooleanSupplier valid){
