@@ -17,15 +17,17 @@ cleanup() {
 trap cleanup EXIT
 ./gradlew :app:assembleDebug
 module_apk="$PWD/app/build/outputs/apk/debug/app-debug.apk"
-# compileSdk/buildTools match the module build; no dependency downloads outside Gradle.
+# Build the standalone probe with the installed Android toolchain.
 d8="$ANDROID_HOME/build-tools/36.0.0/d8"
+platform="$ANDROID_HOME/platforms/android-37.0"
+if [[ ! -f "$platform/android.jar" ]]; then platform="$ANDROID_HOME/platforms/android-37"; fi
 mkdir -p "$probe_dir/classes" "$probe_dir/dex"
 unzip -p "$module_apk" lib/arm64-v8a/libdexkit.so > "$probe_dir/libdexkit.so"
 dexkit_aar="$(rg --files "${GRADLE_USER_HOME:-$HOME/.gradle}/caches/modules-2/files-2.1/org.luckypray/dexkit/2.3.0" | rg '\.aar$' | sed -n '1p')"
 unzip -p "$dexkit_aar" classes.jar > "$probe_dir/dexkit.jar"
 "$JAVA_HOME/bin/javac" -cp "app/build/intermediates/javac/debug/compileDebugJavaWithJavac/classes:$probe_dir/dexkit.jar" -d "$probe_dir/classes" tools/HostFingerprintProbe.java
 "$JAVA_HOME/bin/jar" cf "$probe_dir/probe.jar" -C "$probe_dir/classes" .
-"$d8" --min-api 33 --lib "$ANDROID_HOME/platforms/android-36/android.jar" --classpath app/build/intermediates/javac/debug/compileDebugJavaWithJavac/classes --classpath "$probe_dir/dexkit.jar" --output "$probe_dir/dex" "$probe_dir/probe.jar"
+"$d8" --min-api 33 --lib "$platform/android.jar" --classpath app/build/intermediates/javac/debug/compileDebugJavaWithJavac/classes --classpath "$probe_dir/dexkit.jar" --output "$probe_dir/dex" "$probe_dir/probe.jar"
 remote="$(adb shell mktemp -d /data/local/tmp/colorpods-fingerprints.XXXXXX)"
 adb push "$module_apk" "$remote/module.apk"
 adb push "$probe_dir/libdexkit.so" "$remote/libdexkit.so"
