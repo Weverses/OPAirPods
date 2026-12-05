@@ -20,7 +20,17 @@ public final class DeviceSmoke extends Instrumentation {
     private void emit(String value){report.append(value).append('\n');Bundle b=new Bundle();b.putString("stream",value+"\n");sendStatus(0,b);}
     @Override public void onStart(){
         try{
-            BridgeClient bridge=new BridgeClient(getTargetContext());String address=null;Bundle status=null;String error="";long until=SystemClock.elapsedRealtime()+30_000;
+            BridgeClient bridge=new BridgeClient(getTargetContext());
+            String address=null;Bundle status=null;String error="";long until=SystemClock.elapsedRealtime()+30_000;
+            if ("multipointOn".equals(probe) || "multipointOff".equals(probe)) {
+                if (!BluetoothAdapter.checkBluetoothAddress(statusAddress)) throw new IllegalArgumentException("Paired AirPods address required");
+                boolean enabled="multipointOn".equals(probe);
+                Bundle request=BridgeClient.forDevice(statusAddress);request.putBoolean("enabled",enabled);
+                if(bridge.request(BridgeClient.MULTIPOINT,request).getBoolean("multipoint")!=enabled)
+                    throw new AssertionError("Multipoint setting did not change");
+                emit("PASS: ColorPods multipoint enabled="+enabled);
+                return;
+            }
             if ("restoreControl".equals(probe)) {
                 verifyControlRecovery(bridge);
                 return;
@@ -51,6 +61,7 @@ public final class DeviceSmoke extends Instrumentation {
                 Bundle diagnostic=new Bundle();diagnostic.putBoolean("gameState",true);
                 Bundle base=bridge.request(BridgeClient.STATUS,diagnostic);
                 emit("PASS: Binder status response: manager="+base.getBoolean("manager")+" native="+base.getBoolean("native")+" noticeVersion="+base.getInt("handoffNoticeVersion")+" modeNoticeVersion="+base.getInt("listeningModeNoticeVersion"));
+                emit("Routing backend: version="+base.getInt("routingVersion")+" autoMedia="+base.getBoolean("autoMedia"));
                 emit("Advanced controls backend: version="+base.getInt("advancedControlsVersion"));
                 emit("Head motion backend: version="+base.getInt("headMotionVersion"));
                 emit("Game return: version="+base.getInt("gameReturnVersion")+" enabled="+base.getBoolean("autoGameReturn")
