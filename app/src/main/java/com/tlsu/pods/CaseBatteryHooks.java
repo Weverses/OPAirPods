@@ -20,12 +20,11 @@ final class CaseBatteryHooks {
         module.hook(update).intercept(chain -> {
             BluetoothDevice device = (BluetoothDevice) chain.getArg(0);
             if (device == null) return chain.proceed();
-            // A replaced socket must not overwrite the new connection's readings.
-            if (!module.currentBatteryReader(device)) return null;
             int[] raw = new int[6];
             for (int i = 0; i < 6; i++) raw[i] = (int) chain.getArg(i + 2);
             boolean isMax = (boolean) chain.getArg(1);
-            state.update(device.getAddress(), isMax, raw, SystemClock.elapsedRealtime());
+            // A replaced socket must not overwrite the new connection's readings.
+            if (!module.recordNativeCaseBattery(device, isMax, raw)) return null;
             // Keep the OEM storage, throttling and notification chain. Only
             // release its erroneous unchanged-state guard when data changed.
             try {

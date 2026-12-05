@@ -19,8 +19,8 @@ public final class ColorPodsModule extends XposedModule {
     void info(String message) { log(Log.INFO, "ColorPods", message); }
     void error(String message, Throwable t) { log(Log.ERROR, "ColorPods", message, t); }
 
-    boolean currentBatteryReader(android.bluetooth.BluetoothDevice device) {
-        return backend.currentReader(device, readerSocket.get());
+    boolean recordNativeCaseBattery(android.bluetooth.BluetoothDevice device, boolean isMax, int[] raw) {
+        return backend.recordNativeCaseBattery(device, readerSocket.get(), isMax, raw);
     }
 
     @Override public void onModuleLoaded(ModuleLoadedParam param) {

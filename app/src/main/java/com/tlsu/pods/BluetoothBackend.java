@@ -379,8 +379,12 @@ final class BluetoothBackend extends Binder {
         if (field == null) throw new NoSuchFieldException(key);
         return field.get(manager);
     }
-    boolean currentReader(BluetoothDevice device, BluetoothSocket reader) {
-        return reader == null || sessions.get(device.getAddress()) == reader;
+    synchronized boolean recordNativeCaseBattery(BluetoothDevice device, BluetoothSocket reader,
+                                                  boolean isMax, int[] raw) {
+        String address = device.getAddress();
+        if (reader != null && sessions.get(address) != reader) return false;
+        caseBattery.update(address, isMax, raw, SystemClock.elapsedRealtime());
+        return true;
     }
     synchronized void packet(byte[] bytes, int length, BluetoothDevice device,BluetoothSocket reader) {
         if (device == null || !Routing.header(bytes, length)) return;
